@@ -111,6 +111,30 @@ func _run() -> void:
 	# the interchange lanes existing and traffic moving on the network.
 	print("SLICE_HEIGHT bridge_now=", used_bridge, " ramp_now=", used_ramp)
 
+	# The short run above can still pass after traffic has already begun to jam.
+	# Keep going past 90 simulated seconds and fail if distance stops rising.
+	var travelled_at_80 := float(stats.travelled)
+	for i in range(640):
+		scene.api_step(0.1)
+	var travelled_before_end := float(scene.api_stats().travelled)
+	var moving := 0
+	for i in range(50):
+		scene.api_step(0.1)
+		for vehicle_variant in scene.traffic.vehicles:
+			var vehicle: Dictionary = vehicle_variant
+			if float(vehicle.speed) > 0.4:
+				moving += 1
+	stats = scene.api_stats()
+	print("SLICE_LONG vehicles=", stats.vehicles, " moving_samples=", moving, " travelled=", stats.travelled, " rise_after_80=", float(stats.travelled) - travelled_at_80, " rise_last_5s=", float(stats.travelled) - travelled_before_end)
+	if float(stats.travelled) <= travelled_at_80 + 40.0:
+		failures.append("traffic stalled before 90 seconds, travelled rose only %.1f after the short run" % (float(stats.travelled) - travelled_at_80))
+	if float(stats.travelled) <= travelled_before_end + 5.0 or moving < 1:
+		failures.append("traffic was not still moving at the end of the long run")
+
+	var jam_failures := _long_network_stalls()
+	for failure in jam_failures:
+		failures.append(failure)
+
 	if failures.is_empty():
 		print("SLICE_CHECK_OK")
 		quit(0)
@@ -118,6 +142,45 @@ func _run() -> void:
 		for failure in failures:
 			print("SLICE_CHECK_FAIL ", failure)
 		quit(1)
+
+
+func _long_network_stalls() -> PackedStringArray:
+	var failures: PackedStringArray = []
+	var scene: Node = load("res://scenes/main.tscn").instantiate()
+	root.add_child(scene)
+	scene.testing = true
+	if scene.road_root == null:
+		scene._ready()
+	scene.api_add_road(Vector3(-70, 0, -30), Vector3(-10, 0, -30))
+	scene.api_add_road(Vector3(-10, 0, -30), Vector3(-10, 0, 24))
+	scene.api_add_road(Vector3(-40, 0, 8), Vector3(30, 0, 8))
+	scene.api_add_curve(Vector3(-70, 0, 28), Vector3(-36, 0, 48), Vector3(-62, 0, 46))
+	scene.api_add_road(Vector3(-36, 0, 48), Vector3(-10, 0, 24))
+	scene.api_place_interchange(Vector3(28, 0, -8), 0.15)
+	scene.api_set_playing(true)
+	var travelled_80 := 0.0
+	for step in range(950):
+		scene.api_step(0.1)
+		if step == 799:
+			travelled_80 = float(scene.api_stats().travelled)
+	var travelled_95 := float(scene.api_stats().travelled)
+	var moving := 0
+	for step in range(50):
+		scene.api_step(0.1)
+		for vehicle_variant in scene.traffic.vehicles:
+			var vehicle: Dictionary = vehicle_variant
+			if float(vehicle.speed) > 0.4:
+				moving += 1
+	var stats: Dictionary = scene.api_stats()
+	print("SLICE_NETWORK vehicles=", stats.vehicles, " moving_samples=", moving, " travelled=", stats.travelled, " rise_after_80=", float(stats.travelled) - travelled_80, " rise_last_5s=", float(stats.travelled) - travelled_95)
+	if int(stats.vehicles) < 20:
+		failures.append("long network run did not keep traffic spawned, vehicles=%s" % stats.vehicles)
+	if float(stats.travelled) <= travelled_80 + 40.0:
+		failures.append("long network traffic stalled, travelled rose only %.1f after 80 seconds" % (float(stats.travelled) - travelled_80))
+	if float(stats.travelled) <= travelled_95 + 5.0 or moving < 1:
+		failures.append("long network run was not still moving at the end")
+	scene.queue_free()
+	return failures
 
 
 func _closest_pair(scene: Node) -> String:

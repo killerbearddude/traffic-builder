@@ -460,23 +460,50 @@ func _split_edge_at(edge_id: int, point: Vector3) -> int:
 	var node_id := _add_node(point, bool(edge.interchange))
 	var left := PackedVector3Array()
 	var right := PackedVector3Array()
-	var placed := false
-	left.append(points[0])
-	for i in range(points.size() - 1):
-		var a: Vector3 = points[i]
-		var b: Vector3 = points[i + 1]
-		if not placed and _point_on_segment(point, a, b):
-			left.append(point)
-			right.append(point)
-			placed = true
-		if placed:
-			right.append(b)
-		else:
-			left.append(b)
-	if not placed:
-		left.append(point)
+	var split_index := -1
+	for i in range(1, points.size() - 1):
+		if _flat_distance(point, points[i]) <= 0.45:
+			split_index = i
+			break
+	if split_index != -1:
+		for i in range(split_index + 1):
+			left.append(points[i])
+		left[left.size() - 1] = point
 		right.append(point)
-		right.append(points[points.size() - 1])
+		for i in range(split_index + 1, points.size()):
+			right.append(points[i])
+	else:
+		var placed := false
+		left.append(points[0])
+		for i in range(points.size() - 1):
+			var a: Vector3 = points[i]
+			var b: Vector3 = points[i + 1]
+			if not placed and _flat_distance(_project_on_segment(point, a, b), point) <= 0.7:
+				if _flat_distance(point, a) > 0.2 and _flat_distance(point, b) > 0.2:
+					left.append(point)
+					right.append(point)
+					placed = true
+			if placed:
+				right.append(b)
+			else:
+				left.append(b)
+		if not placed:
+			# Keep both halves on the original polyline instead of leaving the far side attached.
+			var nearest := 1
+			var nearest_d := INF
+			for i in range(1, points.size() - 1):
+				var d := _flat_distance(point, points[i])
+				if d < nearest_d:
+					nearest_d = d
+					nearest = i
+			left = PackedVector3Array()
+			right = PackedVector3Array()
+			for i in range(nearest + 1):
+				left.append(points[i])
+			left[left.size() - 1] = point
+			right.append(point)
+			for i in range(nearest + 1, points.size()):
+				right.append(points[i])
 
 	var kind: String = edge.kind
 	var oneway: bool = edge.oneway
