@@ -1,6 +1,6 @@
 # Traffic Builder
 
-Godot 4 traffic game. The player builds roads and interchanges. This repository currently contains the first playable slice only.
+Godot 4 road and traffic builder. This repository contains a playable builder slice, not a full city game.
 
 Owner: Daniel Harris
 
@@ -14,23 +14,25 @@ The project uses the Compatibility renderer so it can run without a high-end GPU
 
 ## What this slice does
 
-- A small flat 3D map with an orbit, pan, and zoom camera.
-- Draw road: drag on the ground. Nearby ends snap together, and a road drawn across another road splits it so the pieces join into one network.
-- Place diamond: the one interchange in this slice. Click to set the center, drag to aim the highway, then release. The diamond is a grade-separated crossing: an elevated two-way highway, a ground arterial underneath, and four one-way ramps.
-- Play traffic: simple cars spawn, follow lanes, keep a gap from the car ahead, and take turns through junctions. They can drive the player roads and the diamond, including the bridge and ramps.
-- The map starts empty and paused so the road layout can be built first.
+- A small flat 3D map with a smoothed orbit, pan, and zoom camera.
+- Draw road: click or drag to set the start and end, then move the mouse to curve the road and click to build. A preview stays up until the road is committed. Ends snap to existing roads and nodes, and a road drawn across another road splits it so the network stays connected.
+- Roads have shoulders, lane width, edge lines, and a dashed center line. Junctions get a simple paved pad where three or more roads meet.
+- Place diamond: the one interchange in this slice. Click to set the center, drag to aim the highway, then release. The diamond is grade-separated: an elevated two-way highway, a ground arterial underneath, and four curved one-way ramps. Highway ends slope down so player roads can snap on.
+- Play traffic: cars follow lanes and curves, keep spacing, slow for turns and junctions, and use the ramps and bridge.
+- Undo removes the last road or interchange.
 
 ## Controls
 
 | Action | Control |
 | --- | --- |
-| Draw a road | Draw road, then left-drag on the map |
+| Draw a curved road | Draw road, click or drag the ends, move to curve, click to build |
 | Place the diamond | Place diamond, left-click, drag to aim, release |
+| Undo | Undo, or Ctrl+Z |
 | Play or pause traffic | Play traffic, or Space |
 | Orbit camera | Right-drag |
 | Pan camera | Middle-drag |
 | Zoom | Mouse wheel |
-| Cancel a drag | Escape |
+| Cancel a draw | Escape |
 
 ## Verify
 
@@ -44,4 +46,4 @@ A passing run prints `SLICE_CHECK_OK`.
 
 ## Limits
 
-This is not a city simulation. There is no economy, zoning, save system, or multiplayer. Roads are straight segments. Traffic uses lane following and junction yielding, not a full driver model. Only one diamond interchange can be placed; placing another replaces the first. Art is generated meshes and primitives.
+This is not a city simulation. There is no economy, zoning, save system, or multiplayer. Curves are single bends, not freeform splines. Junctions use a paved pad rather than modeled curb returns. Traffic follows lanes and yields at junctions; it is not a full driver model. Only one diamond interchange can be placed; placing another replaces the first. Art is generated meshes.

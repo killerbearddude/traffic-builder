@@ -1,16 +1,17 @@
 class_name RoadNetwork
 extends RefCounted
 
-## Road graph for the first playable slice.
-## Player roads are two-way and stay on the ground. The diamond interchange
-## adds an elevated highway, a ground arterial, and four one-way ramps.
+## Road graph for the playable builder.
+## Player roads are two-way ground curves. The diamond adds an elevated highway,
+## a ground arterial, and four one-way ramps.
 
-const SNAP := 4.5
+const SNAP := 5.0
 const MIN_LEN := 6.0
-const LANE_OFFSET := 1.9
+const LANE_OFFSET := 1.85
 const HEIGHT_CONNECT := 1.6
-const GROUND_Y := 0.12
-const DECK_Y := 5.2
+const GROUND_Y := 0.14
+const DECK_Y := 6.0
+const SAMPLE := 2.0
 
 var nodes: Array = []
 var edges: Array = []
@@ -32,51 +33,52 @@ func clear() -> void:
 	version += 1
 
 
+func snapshot() -> Dictionary:
+	return {
+		"nodes": _copy_nodes(),
+		"edges": _copy_edges(),
+		"has_interchange": has_interchange,
+		"next_node_id": _next_node_id,
+		"next_edge_id": _next_edge_id,
+	}
+
+
+func restore(snap: Dictionary) -> void:
+	nodes = _copy_nodes_from(snap.nodes)
+	edges = _copy_edges_from(snap.edges)
+	has_interchange = bool(snap.has_interchange)
+	_next_node_id = int(snap.next_node_id)
+	_next_edge_id = int(snap.next_edge_id)
+	_rebuild_lanes()
+	version += 1
+
+
 func add_player_road(a: Vector3, b: Vector3) -> bool:
-	a = Vector3(a.x, GROUND_Y, a.z)
-	b = Vector3(b.x, GROUND_Y, b.z)
-	if _flat_distance(a, b) < MIN_LEN:
+	return add_player_curve(make_curve(a, b, a.lerp(b, 0.5), Vector3.ZERO))
+
+
+func add_player_curve(points: PackedVector3Array) -> bool:
+	if points.size() < 2:
+		return false
+	var curve := _resample(_flatten(points), SAMPLE)
+	if _polyline_length(curve) < MIN_LEN:
 		return false
 
-	var start_id := _snap_or_create(a)
-	var end_id := _snap_or_create(b)
+	var start_id := _snap_or_create(curve[0])
+	var end_id := _snap_or_create(curve[curve.size() - 1])
 	if start_id == end_id:
 		return false
+	curve[0] = _node(start_id).pos
+	curve[curve.size() - 1] = _node(end_id).pos
+	curve = _resample(curve, SAMPLE)
 
-	var start_pos: Vector3 = _node(start_id).pos
-	var end_pos: Vector3 = _node(end_id).pos
-	var splits: Array = [{"t": 0.0, "id": start_id}, {"t": 1.0, "id": end_id}]
-
-	for node in nodes:
-		if node.id == start_id or node.id == end_id:
-			continue
-		if absf(node.pos.y - GROUND_Y) > HEIGHT_CONNECT:
-			continue
-		var node_t := _segment_parameter(node.pos, start_pos, end_pos)
-		if node_t <= 0.02 or node_t >= 0.98:
-			continue
-		var projected := start_pos.lerp(end_pos, node_t)
-		if _flat_distance(node.pos, projected) <= 1.25:
-			splits.append({"t": node_t, "id": node.id})
-
-	var edge_ids: Array = []
-	for edge in edges:
-		edge_ids.append(edge.id)
-	for edge_id in edge_ids:
-		var edge: Dictionary = _edge(edge_id)
-		if edge.is_empty() or not _edge_connects_at_height(edge, GROUND_Y):
-			continue
-		var hit = _segment_hit(start_pos, end_pos, edge.points[0], edge.points[edge.points.size() - 1])
-		if hit == null:
-			continue
-		var point: Vector3 = hit.point
-		point.y = GROUND_Y
-		if _flat_distance(point, start_pos) < 1.0 or _flat_distance(point, end_pos) < 1.0:
-			continue
-		var node_id := _split_edge_at(edge.id, point)
-		splits.append({"t": hit.t, "id": node_id})
-
-	splits.sort_custom(func(x, y): return x.t < y.t)
+	var splits: Array = [
+		{"dist": 0.0, "id": start_id},
+		{"dist": _polyline_length(curve), "id": end_id},
+	]
+	_collect_node_splits(curve, start_id, end_id, splits)
+	_collect_crossings(curve, splits)
+	splits.sort_custom(func(x, y): return float(x.dist) < float(y.dist))
 
 	var added := false
 	for i in range(splits.size() - 1):
@@ -84,11 +86,18 @@ func add_player_road(a: Vector3, b: Vector3) -> bool:
 		var id_b: int = splits[i + 1].id
 		if id_a == id_b:
 			continue
-		if _flat_distance(_node(id_a).pos, _node(id_b).pos) < MIN_LEN * 0.45:
+		var d0: float = splits[i].dist
+		var d1: float = splits[i + 1].dist
+		if d1 - d0 < MIN_LEN * 0.4:
 			continue
 		if _edge_between(id_a, id_b) != -1:
 			continue
-		_add_edge(id_a, id_b, _straight(_node(id_a).pos, _node(id_b).pos), "surface", false, false)
+		var piece := _slice_polyline(curve, d0, d1)
+		if piece.size() < 2:
+			continue
+		piece[0] = _node(id_a).pos
+		piece[piece.size() - 1] = _node(id_b).pos
+		_add_edge(id_a, id_b, piece, "surface", false, false)
 		added = true
 
 	if added:
@@ -97,40 +106,111 @@ func add_player_road(a: Vector3, b: Vector3) -> bool:
 	return added
 
 
+func make_curve(start: Vector3, end: Vector3, bend: Vector3, start_dir: Vector3) -> PackedVector3Array:
+	start = Vector3(start.x, GROUND_Y, start.z)
+	end = Vector3(end.x, GROUND_Y, end.z)
+	bend = Vector3(bend.x, GROUND_Y, bend.z)
+	var control := bend * 2.0 - (start + end) * 0.5
+	if start_dir.length() > 0.1:
+		var dir := Vector3(start_dir.x, 0.0, start_dir.z).normalized()
+		var ahead := start + dir * maxf(_flat_distance(start, end) * 0.35, 8.0)
+		control = control.lerp(ahead, 0.35)
+	var length := _flat_distance(start, end) + _flat_distance(start, bend) * 0.35
+	var steps := clampi(int(length / SAMPLE) + 2, 8, 48)
+	var points := PackedVector3Array()
+	for i in range(steps + 1):
+		var t := float(i) / float(steps)
+		points.append(_bezier(start, control, end, t))
+	return points
+
+
+func preview_snap(point: Vector3) -> Vector3:
+	point = Vector3(point.x, GROUND_Y, point.z)
+	var best := point
+	var best_d := SNAP
+	for node_variant in nodes:
+		var node: Dictionary = node_variant
+		var pos: Vector3 = node.pos
+		if absf(pos.y - GROUND_Y) > HEIGHT_CONNECT:
+			continue
+		var d := _flat_distance(pos, point)
+		if d < best_d:
+			best_d = d
+			best = pos
+	if best_d < SNAP:
+		return best
+	for edge_variant in edges:
+		var edge: Dictionary = edge_variant
+		if not _edge_connects_at_height(edge, GROUND_Y):
+			continue
+		var projected: Dictionary = _project_on_polyline(point, edge.points)
+		if float(projected.distance) < best_d:
+			best_d = float(projected.distance)
+			best = projected.point
+	if best_d < SNAP:
+		best.y = GROUND_Y
+		return best
+	return Vector3(snappedf(point.x, 1.0), GROUND_Y, snappedf(point.z, 1.0))
+
+
+func start_direction(point: Vector3) -> Vector3:
+	var snapped := preview_snap(point)
+	for node_variant in nodes:
+		var node: Dictionary = node_variant
+		var pos: Vector3 = node.pos
+		if _flat_distance(pos, snapped) > 0.6:
+			continue
+		var edge_ids: Array = node.edges
+		if edge_ids.is_empty():
+			return Vector3.ZERO
+		var edge: Dictionary = _edge(int(edge_ids[0]))
+		var pts: PackedVector3Array = edge.points
+		if int(edge.a) == int(node.id):
+			return (pts[1] - pts[0]).normalized()
+		return (pts[pts.size() - 2] - pts[pts.size() - 1]).normalized()
+	return Vector3.ZERO
+
+
 func place_diamond(center: Vector3, yaw: float) -> bool:
 	if has_interchange:
 		_remove_interchange()
 
 	center = Vector3(center.x, GROUND_Y, center.z)
 	var ids := {}
-	ids.west_end = _add_node(_xform(Vector3(-52, GROUND_Y, 0), center, yaw), true)
-	ids.west_top = _add_node(_xform(Vector3(-34, DECK_Y, 0), center, yaw), true)
+	ids.west_end = _add_node(_xform(Vector3(-56, GROUND_Y, 0), center, yaw), true)
+	ids.west_top = _add_node(_xform(Vector3(-36, DECK_Y, 0), center, yaw), true)
 	ids.west_ramp = _add_node(_xform(Vector3(-22, DECK_Y, 0), center, yaw), true)
 	ids.bridge = _add_node(_xform(Vector3(0, DECK_Y, 0), center, yaw), true)
 	ids.east_ramp = _add_node(_xform(Vector3(22, DECK_Y, 0), center, yaw), true)
-	ids.east_top = _add_node(_xform(Vector3(34, DECK_Y, 0), center, yaw), true)
-	ids.east_end = _add_node(_xform(Vector3(52, GROUND_Y, 0), center, yaw), true)
-	ids.art_north = _add_node(_xform(Vector3(0, GROUND_Y, -46), center, yaw), true)
-	ids.north_junc = _add_node(_xform(Vector3(0, GROUND_Y, -18), center, yaw), true)
-	ids.south_junc = _add_node(_xform(Vector3(0, GROUND_Y, 18), center, yaw), true)
-	ids.art_south = _add_node(_xform(Vector3(0, GROUND_Y, 46), center, yaw), true)
+	ids.east_top = _add_node(_xform(Vector3(36, DECK_Y, 0), center, yaw), true)
+	ids.east_end = _add_node(_xform(Vector3(56, GROUND_Y, 0), center, yaw), true)
+	ids.art_north = _add_node(_xform(Vector3(0, GROUND_Y, -50), center, yaw), true)
+	ids.north_junc = _add_node(_xform(Vector3(0, GROUND_Y, -20), center, yaw), true)
+	ids.south_junc = _add_node(_xform(Vector3(0, GROUND_Y, 20), center, yaw), true)
+	ids.art_south = _add_node(_xform(Vector3(0, GROUND_Y, 50), center, yaw), true)
 
-	_add_poly(ids.west_end, ids.west_top, "highway", false)
-	_add_poly(ids.west_top, ids.west_ramp, "highway", false)
-	_add_poly(ids.west_ramp, ids.bridge, "highway", false)
-	_add_poly(ids.bridge, ids.east_ramp, "highway", false)
-	_add_poly(ids.east_ramp, ids.east_top, "highway", false)
-	_add_poly(ids.east_top, ids.east_end, "highway", false)
+	_add_sampled(ids.west_end, ids.west_top, "highway")
+	_add_sampled(ids.west_top, ids.west_ramp, "highway")
+	_add_sampled(ids.west_ramp, ids.bridge, "highway")
+	_add_sampled(ids.bridge, ids.east_ramp, "highway")
+	_add_sampled(ids.east_ramp, ids.east_top, "highway")
+	_add_sampled(ids.east_top, ids.east_end, "highway")
+	_add_sampled(ids.art_north, ids.north_junc, "arterial")
+	_add_sampled(ids.north_junc, ids.south_junc, "arterial")
+	_add_sampled(ids.south_junc, ids.art_south, "arterial")
 
-	_add_poly(ids.art_north, ids.north_junc, "arterial", false)
-	_add_poly(ids.north_junc, ids.south_junc, "arterial", false)
-	_add_poly(ids.south_junc, ids.art_south, "arterial", false)
-
-	# Right-hand diamond: eastbound uses the +Z side, westbound the -Z side.
-	_add_ramp(ids.west_ramp, ids.south_junc, center, yaw, Vector3(-22, DECK_Y, 3.2), Vector3(-10, 2.4, 12), Vector3(-3.5, GROUND_Y, 18))
-	_add_ramp(ids.south_junc, ids.east_ramp, center, yaw, Vector3(3.5, GROUND_Y, 18), Vector3(10, 2.4, 12), Vector3(22, DECK_Y, 3.2))
-	_add_ramp(ids.east_ramp, ids.north_junc, center, yaw, Vector3(22, DECK_Y, -3.2), Vector3(10, 2.4, -12), Vector3(3.5, GROUND_Y, -18))
-	_add_ramp(ids.north_junc, ids.west_ramp, center, yaw, Vector3(-3.5, GROUND_Y, -18), Vector3(-10, 2.4, -12), Vector3(-22, DECK_Y, -3.2))
+	_add_ramp(ids.west_ramp, ids.south_junc, center, yaw, [
+		Vector3(-22, DECK_Y, 3.4), Vector3(-16, DECK_Y, 7.5), Vector3(-8, 2.6, 14), Vector3(-2.2, GROUND_Y, 20),
+	])
+	_add_ramp(ids.south_junc, ids.east_ramp, center, yaw, [
+		Vector3(2.2, GROUND_Y, 20), Vector3(8, 2.6, 14), Vector3(16, DECK_Y, 7.5), Vector3(22, DECK_Y, 3.4),
+	])
+	_add_ramp(ids.east_ramp, ids.north_junc, center, yaw, [
+		Vector3(22, DECK_Y, -3.4), Vector3(16, DECK_Y, -7.5), Vector3(8, 2.6, -14), Vector3(2.2, GROUND_Y, -20),
+	])
+	_add_ramp(ids.north_junc, ids.west_ramp, center, yaw, [
+		Vector3(-2.2, GROUND_Y, -20), Vector3(-8, 2.6, -14), Vector3(-16, DECK_Y, -7.5), Vector3(-22, DECK_Y, -3.4),
+	])
 
 	has_interchange = true
 	_connect_nearby_player_roads()
@@ -142,6 +222,16 @@ func place_diamond(center: Vector3, yaw: float) -> bool:
 func lane_pose(lane_id: int, dist: float) -> Dictionary:
 	var lane: Dictionary = lanes[lane_id]
 	return _sample(lane.points, lane.cum, dist)
+
+
+func lane_curvature(lane_id: int, dist: float) -> float:
+	var lane: Dictionary = lanes[lane_id]
+	var length: float = lane.length
+	var a: Dictionary = _sample(lane.points, lane.cum, clampf(dist, 0.0, length))
+	var b: Dictionary = _sample(lane.points, lane.cum, clampf(dist + 4.0, 0.0, length))
+	var ta: Vector3 = a.tangent
+	var tb: Vector3 = b.tangent
+	return ta.angle_to(tb)
 
 
 func node_count() -> int:
@@ -157,7 +247,8 @@ func connected_components() -> int:
 		return 0
 	var seen := {}
 	var components := 0
-	for node in nodes:
+	for node_variant in nodes:
+		var node: Dictionary = node_variant
 		if seen.has(node.id):
 			continue
 		components += 1
@@ -165,68 +256,131 @@ func connected_components() -> int:
 		seen[node.id] = true
 		while not stack.is_empty():
 			var current: int = stack.pop_back()
-			for edge_id in _node(current).edges:
-				var edge: Dictionary = _edge(edge_id)
-				var other: int = edge.b if edge.a == current else edge.a
+			var current_node: Dictionary = _node(current)
+			for edge_id in current_node.edges:
+				var edge: Dictionary = _edge(int(edge_id))
+				var other: int = int(edge.b) if int(edge.a) == current else int(edge.a)
 				if not seen.has(other):
 					seen[other] = true
 					stack.append(other)
 	return components
 
 
+func _collect_node_splits(curve: PackedVector3Array, start_id: int, end_id: int, splits: Array) -> void:
+	for node_variant in nodes:
+		var node: Dictionary = node_variant
+		var node_id: int = node.id
+		if node_id == start_id or node_id == end_id:
+			continue
+		var pos: Vector3 = node.pos
+		if absf(pos.y - GROUND_Y) > HEIGHT_CONNECT:
+			continue
+		var projected: Dictionary = _project_on_polyline(pos, curve)
+		if float(projected.distance) <= 1.35:
+			var dist := _distance_along(curve, projected.point)
+			var total := _polyline_length(curve)
+			if dist > 1.0 and dist < total - 1.0:
+				splits.append({"dist": dist, "id": node_id})
+
+
+func _collect_crossings(curve: PackedVector3Array, splits: Array) -> void:
+	var edge_ids: Array = []
+	for edge_variant in edges:
+		var edge: Dictionary = edge_variant
+		edge_ids.append(edge.id)
+	for edge_id_variant in edge_ids:
+		var edge: Dictionary = _edge(int(edge_id_variant))
+		if edge.is_empty() or not _edge_connects_at_height(edge, GROUND_Y):
+			continue
+		var existing: PackedVector3Array = edge.points
+		for i in range(curve.size() - 1):
+			for j in range(existing.size() - 1):
+				var hit = _segment_hit(curve[i], curve[i + 1], existing[j], existing[j + 1])
+				if hit == null:
+					continue
+				var point: Vector3 = hit.point
+				point.y = GROUND_Y
+				if _flat_distance(point, curve[0]) < 1.0 or _flat_distance(point, curve[curve.size() - 1]) < 1.0:
+					continue
+				var already := false
+				for split_variant in splits:
+					var split: Dictionary = split_variant
+					var split_node: Dictionary = _node(int(split.id))
+					if not split_node.is_empty() and _flat_distance(split_node.pos, point) < 0.8:
+						already = true
+						break
+				if already:
+					continue
+				var node_id := _split_edge_at(int(edge.id), point)
+				var dist := _distance_along(curve, point)
+				splits.append({"dist": dist, "id": node_id})
+
+
 func _connect_nearby_player_roads() -> void:
 	var terminals: Array = []
-	for node in nodes:
-		if node.interchange and node.pos.y <= GROUND_Y + 0.2 and _is_terminal(node.id):
+	for node_variant in nodes:
+		var node: Dictionary = node_variant
+		var pos: Vector3 = node.pos
+		if bool(node.interchange) and pos.y <= GROUND_Y + 0.2 and _is_terminal(int(node.id)):
 			terminals.append(node.id)
 	var player_nodes: Array = []
-	for node in nodes:
-		if not node.interchange:
+	for node_variant in nodes:
+		var node: Dictionary = node_variant
+		if not bool(node.interchange):
 			player_nodes.append(node.id)
-	for terminal_id in terminals:
+	for terminal_variant in terminals:
+		var terminal_id: int = terminal_variant
 		var terminal: Dictionary = _node(terminal_id)
-		for player_id in player_nodes:
+		var terminal_pos: Vector3 = terminal.pos
+		for player_variant in player_nodes:
+			var player_id: int = player_variant
 			if _node_index(player_id) == -1:
 				continue
 			var player: Dictionary = _node(player_id)
-			if _flat_distance(terminal.pos, player.pos) <= SNAP and absf(terminal.pos.y - player.pos.y) <= HEIGHT_CONNECT:
+			var player_pos: Vector3 = player.pos
+			if _flat_distance(terminal_pos, player_pos) <= SNAP and absf(terminal_pos.y - player_pos.y) <= HEIGHT_CONNECT:
 				_merge_nodes(terminal_id, player_id)
 
 
 func _is_terminal(node_id: int) -> bool:
 	var node: Dictionary = _node(node_id)
-	# Highway and arterial ends are the only ground interchange nodes with one edge
-	# before player roads attach. Junctions have more edges, so skip those.
-	return node.edges.size() <= 1
+	var edge_ids: Array = node.edges
+	return edge_ids.size() <= 1
 
 
 func _remove_interchange() -> void:
 	var kept_edges: Array = []
-	for edge in edges:
-		if edge.interchange:
+	for edge_variant in edges:
+		var edge: Dictionary = edge_variant
+		if bool(edge.interchange):
 			_unlink_edge(edge)
 		else:
 			kept_edges.append(edge)
 	edges = kept_edges
 	var kept_nodes: Array = []
-	for node in nodes:
-		if node.edges.is_empty() and node.interchange:
+	for node_variant in nodes:
+		var node: Dictionary = node_variant
+		var edge_ids: Array = node.edges
+		if edge_ids.is_empty() and bool(node.interchange):
 			continue
-		node.interchange = false if node.edges.is_empty() else node.interchange
-		if node.edges.is_empty():
+		if edge_ids.is_empty():
 			continue
+		if not bool(node.interchange) or edge_ids.size() > 0:
+			node.interchange = bool(node.interchange) and edge_ids.size() > 0
 		kept_nodes.append(node)
 	nodes = kept_nodes
 	has_interchange = false
 
 
 func _unlink_edge(edge: Dictionary) -> void:
-	var a := _node(edge.a)
-	var b := _node(edge.b)
+	var a := _node(int(edge.a))
+	var b := _node(int(edge.b))
 	if not a.is_empty():
-		a.edges.erase(edge.id)
+		var a_edges: Array = a.edges
+		a_edges.erase(edge.id)
 	if not b.is_empty():
-		b.edges.erase(edge.id)
+		var b_edges: Array = b.edges
+		b_edges.erase(edge.id)
 
 
 func _merge_nodes(keep_id: int, drop_id: int) -> void:
@@ -236,46 +390,54 @@ func _merge_nodes(keep_id: int, drop_id: int) -> void:
 	if drop.is_empty():
 		return
 	var moving: Array = drop.edges.duplicate()
-	for edge_id in moving:
-		var edge: Dictionary = _edge(edge_id)
-		if edge.a == drop_id:
+	var keep_pos: Vector3 = _node(keep_id).pos
+	for edge_id_variant in moving:
+		var edge: Dictionary = _edge(int(edge_id_variant))
+		var points: PackedVector3Array = edge.points
+		if int(edge.a) == drop_id:
 			edge.a = keep_id
-			edge.points[0] = _node(keep_id).pos
-		if edge.b == drop_id:
+			points[0] = keep_pos
+			edge.points = points
+		if int(edge.b) == drop_id:
 			edge.b = keep_id
-			edge.points[edge.points.size() - 1] = _node(keep_id).pos
-		if edge.a == edge.b:
-			_delete_edge(edge_id)
+			points[points.size() - 1] = keep_pos
+			edge.points = points
+		if int(edge.a) == int(edge.b):
+			_delete_edge(int(edge.id))
 			continue
-		if not _node(keep_id).edges.has(edge_id):
-			_node(keep_id).edges.append(edge_id)
-	drop.edges.clear()
+		var keep_edges: Array = _node(keep_id).edges
+		if not keep_edges.has(edge.id):
+			keep_edges.append(edge.id)
+	drop.edges = []
 	_remove_node(drop_id)
 
 
 func _snap_or_create(point: Vector3) -> int:
 	var best_node := -1
 	var best_node_d := SNAP
-	for node in nodes:
-		if absf(node.pos.y - point.y) > HEIGHT_CONNECT:
+	for node_variant in nodes:
+		var node: Dictionary = node_variant
+		var pos: Vector3 = node.pos
+		if absf(pos.y - point.y) > HEIGHT_CONNECT:
 			continue
-		var d := _flat_distance(node.pos, point)
+		var d := _flat_distance(pos, point)
 		if d < best_node_d:
 			best_node_d = d
-			best_node = node.id
+			best_node = int(node.id)
 	if best_node != -1:
 		return best_node
 
 	var best_edge := -1
 	var best_edge_d := SNAP
 	var best_point := point
-	for edge in edges:
+	for edge_variant in edges:
+		var edge: Dictionary = edge_variant
 		if not _edge_connects_at_height(edge, point.y):
 			continue
-		var projected := _project_on_polyline(point, edge.points)
-		if projected.distance < best_edge_d:
-			best_edge_d = projected.distance
-			best_edge = edge.id
+		var projected: Dictionary = _project_on_polyline(point, edge.points)
+		if float(projected.distance) < best_edge_d:
+			best_edge_d = float(projected.distance)
+			best_edge = int(edge.id)
 			best_point = projected.point
 	if best_edge != -1:
 		best_point.y = GROUND_Y
@@ -289,19 +451,20 @@ func _split_edge_at(edge_id: int, point: Vector3) -> int:
 	var edge: Dictionary = _edge(edge_id)
 	if edge.is_empty():
 		return _add_node(point, false)
-	if _flat_distance(point, _node(edge.a).pos) <= 0.8:
-		return edge.a
-	if _flat_distance(point, _node(edge.b).pos) <= 0.8:
-		return edge.b
+	var points: PackedVector3Array = edge.points
+	if _flat_distance(point, _node(int(edge.a)).pos) <= 0.8:
+		return int(edge.a)
+	if _flat_distance(point, _node(int(edge.b)).pos) <= 0.8:
+		return int(edge.b)
 
-	var node_id := _add_node(point, edge.interchange)
+	var node_id := _add_node(point, bool(edge.interchange))
 	var left := PackedVector3Array()
 	var right := PackedVector3Array()
 	var placed := false
-	left.append(edge.points[0])
-	for i in range(edge.points.size() - 1):
-		var a: Vector3 = edge.points[i]
-		var b: Vector3 = edge.points[i + 1]
+	left.append(points[0])
+	for i in range(points.size() - 1):
+		var a: Vector3 = points[i]
+		var b: Vector3 = points[i + 1]
 		if not placed and _point_on_segment(point, a, b):
 			left.append(point)
 			right.append(point)
@@ -313,7 +476,7 @@ func _split_edge_at(edge_id: int, point: Vector3) -> int:
 	if not placed:
 		left.append(point)
 		right.append(point)
-		right.append(edge.points[edge.points.size() - 1])
+		right.append(points[points.size() - 1])
 
 	var kind: String = edge.kind
 	var oneway: bool = edge.oneway
@@ -326,18 +489,22 @@ func _split_edge_at(edge_id: int, point: Vector3) -> int:
 	return node_id
 
 
-func _add_poly(a_id: int, b_id: int, kind: String, oneway: bool) -> void:
-	_add_edge(a_id, b_id, _straight(_node(a_id).pos, _node(b_id).pos), kind, oneway, true)
+func _add_sampled(a_id: int, b_id: int, kind: String) -> void:
+	var a: Vector3 = _node(a_id).pos
+	var b: Vector3 = _node(b_id).pos
+	_add_edge(a_id, b_id, _resample(_straight(a, b), SAMPLE), kind, false, true)
 
 
-func _add_ramp(a_id: int, b_id: int, center: Vector3, yaw: float, c0: Vector3, c1: Vector3, c2: Vector3) -> void:
+func _add_ramp(a_id: int, b_id: int, center: Vector3, yaw: float, controls: Array) -> void:
 	var points := PackedVector3Array()
-	points.append(_node(a_id).pos)
-	for i in range(1, 8):
-		var t := float(i) / 8.0
-		var p := _bezier(c0, c1, c2, t)
-		points.append(_xform(p, center, yaw))
-	points.append(_node(b_id).pos)
+	var start: Vector3 = _node(a_id).pos
+	var finish: Vector3 = _node(b_id).pos
+	points.append(start)
+	var steps := 18
+	for i in range(1, steps):
+		var t := float(i) / float(steps)
+		points.append(_xform(_bezier_cubic(controls[0], controls[1], controls[2], controls[3], t), center, yaw))
+	points.append(finish)
 	_add_edge(a_id, b_id, points, "ramp", true, true)
 
 
@@ -350,7 +517,7 @@ func _add_node(pos: Vector3, interchange: bool) -> int:
 	}
 	_next_node_id += 1
 	nodes.append(node)
-	return node.id
+	return int(node.id)
 
 
 func _add_edge(a_id: int, b_id: int, points: PackedVector3Array, kind: String, oneway: bool, interchange: bool) -> int:
@@ -365,35 +532,41 @@ func _add_edge(a_id: int, b_id: int, points: PackedVector3Array, kind: String, o
 	}
 	_next_edge_id += 1
 	edges.append(edge)
-	_node(a_id).edges.append(edge.id)
-	_node(b_id).edges.append(edge.id)
-	return edge.id
+	var a_edges: Array = _node(a_id).edges
+	var b_edges: Array = _node(b_id).edges
+	a_edges.append(edge.id)
+	b_edges.append(edge.id)
+	return int(edge.id)
 
 
 func _delete_edge(edge_id: int) -> void:
 	for i in range(edges.size()):
-		if edges[i].id == edge_id:
-			_unlink_edge(edges[i])
+		var edge: Dictionary = edges[i]
+		if int(edge.id) == edge_id:
+			_unlink_edge(edge)
 			edges.remove_at(i)
 			return
 
 
 func _remove_node(node_id: int) -> void:
 	for i in range(nodes.size()):
-		if nodes[i].id == node_id:
+		var node: Dictionary = nodes[i]
+		if int(node.id) == node_id:
 			nodes.remove_at(i)
 			return
 
 
 func _rebuild_lanes() -> void:
 	lanes.clear()
-	for edge in edges:
-		if edge.oneway:
+	for edge_variant in edges:
+		var edge: Dictionary = edge_variant
+		if bool(edge.oneway):
 			_append_lane(edge, true, 0.0)
 		else:
 			_append_lane(edge, true, LANE_OFFSET)
 			_append_lane(edge, false, LANE_OFFSET)
-	for lane in lanes:
+	for lane_variant in lanes:
+		var lane: Dictionary = lane_variant
 		lane.next = _outgoing(lane)
 
 
@@ -421,10 +594,11 @@ func _append_lane(edge: Dictionary, forward: bool, offset: float) -> void:
 func _outgoing(lane: Dictionary) -> Array:
 	var straight: Array = []
 	var reverse: Array = []
-	for other in lanes:
-		if other.from != lane.to:
+	for other_variant in lanes:
+		var other: Dictionary = other_variant
+		if int(other.from) != int(lane.to):
 			continue
-		if other.edge == lane.edge and other.forward != lane.forward:
+		if int(other.edge) == int(lane.edge) and bool(other.forward) != bool(lane.forward):
 			reverse.append(other.id)
 		else:
 			straight.append(other.id)
@@ -434,36 +608,87 @@ func _outgoing(lane: Dictionary) -> Array:
 
 
 func _edge_connects_at_height(edge: Dictionary, y: float) -> bool:
-	var mid: Vector3 = edge.points[edge.points.size() / 2]
-	return absf(mid.y - y) <= HEIGHT_CONNECT and absf(edge.points[0].y - y) <= HEIGHT_CONNECT + 0.4
+	var points: PackedVector3Array = edge.points
+	var mid: Vector3 = points[points.size() / 2]
+	return absf(mid.y - y) <= HEIGHT_CONNECT and absf(points[0].y - y) <= HEIGHT_CONNECT + 0.4
 
 
 func _edge_between(a_id: int, b_id: int) -> int:
-	for edge in edges:
-		if (edge.a == a_id and edge.b == b_id) or (edge.a == b_id and edge.b == a_id):
-			return edge.id
+	for edge_variant in edges:
+		var edge: Dictionary = edge_variant
+		if (int(edge.a) == a_id and int(edge.b) == b_id) or (int(edge.a) == b_id and int(edge.b) == a_id):
+			return int(edge.id)
 	return -1
 
 
 func _node(node_id: int) -> Dictionary:
-	for node in nodes:
-		if node.id == node_id:
+	for node_variant in nodes:
+		var node: Dictionary = node_variant
+		if int(node.id) == node_id:
 			return node
 	return {}
 
 
 func _edge(edge_id: int) -> Dictionary:
-	for edge in edges:
-		if edge.id == edge_id:
+	for edge_variant in edges:
+		var edge: Dictionary = edge_variant
+		if int(edge.id) == edge_id:
 			return edge
 	return {}
 
 
 func _node_index(node_id: int) -> int:
 	for i in range(nodes.size()):
-		if nodes[i].id == node_id:
+		var node: Dictionary = nodes[i]
+		if int(node.id) == node_id:
 			return i
 	return -1
+
+
+func _copy_nodes() -> Array:
+	return _copy_nodes_from(nodes)
+
+
+func _copy_edges() -> Array:
+	return _copy_edges_from(edges)
+
+
+func _copy_nodes_from(source: Array) -> Array:
+	var out: Array = []
+	for node_variant in source:
+		var node: Dictionary = node_variant
+		var edge_ids: Array = node.edges
+		out.append({
+			"id": node.id,
+			"pos": node.pos,
+			"edges": edge_ids.duplicate(),
+			"interchange": node.interchange,
+		})
+	return out
+
+
+func _copy_edges_from(source: Array) -> Array:
+	var out: Array = []
+	for edge_variant in source:
+		var edge: Dictionary = edge_variant
+		var points: PackedVector3Array = edge.points
+		out.append({
+			"id": edge.id,
+			"a": edge.a,
+			"b": edge.b,
+			"points": points.duplicate(),
+			"kind": edge.kind,
+			"oneway": edge.oneway,
+			"interchange": edge.interchange,
+		})
+	return out
+
+
+func _flatten(points: PackedVector3Array) -> PackedVector3Array:
+	var out := PackedVector3Array()
+	for point in points:
+		out.append(Vector3(point.x, GROUND_Y, point.z))
+	return out
 
 
 func _straight(a: Vector3, b: Vector3) -> PackedVector3Array:
@@ -471,6 +696,58 @@ func _straight(a: Vector3, b: Vector3) -> PackedVector3Array:
 	points.append(a)
 	points.append(b)
 	return points
+
+
+func _resample(points: PackedVector3Array, spacing: float) -> PackedVector3Array:
+	if points.size() < 2:
+		return points
+	var cum := _cumulative(points)
+	var total: float = cum[cum.size() - 1]
+	var out := PackedVector3Array()
+	out.append(points[0])
+	var dist := spacing
+	while dist < total - 0.05:
+		var sample: Dictionary = _sample(points, cum, dist)
+		out.append(sample.pos)
+		dist += spacing
+	out.append(points[points.size() - 1])
+	return out
+
+
+func _polyline_length(points: PackedVector3Array) -> float:
+	var total := 0.0
+	for i in range(1, points.size()):
+		total += points[i - 1].distance_to(points[i])
+	return total
+
+
+func _distance_along(points: PackedVector3Array, point: Vector3) -> float:
+	var best_d := INF
+	var best_along := 0.0
+	var walked := 0.0
+	for i in range(points.size() - 1):
+		var a: Vector3 = points[i]
+		var b: Vector3 = points[i + 1]
+		var projected := _project_on_segment(point, a, b)
+		var d := _flat_distance(point, projected)
+		if d < best_d:
+			best_d = d
+			best_along = walked + a.distance_to(projected)
+		walked += a.distance_to(b)
+	return best_along
+
+
+func _slice_polyline(points: PackedVector3Array, d0: float, d1: float) -> PackedVector3Array:
+	var cum := _cumulative(points)
+	var out := PackedVector3Array()
+	var start: Dictionary = _sample(points, cum, d0)
+	out.append(start.pos)
+	for i in range(points.size()):
+		if cum[i] > d0 + 0.05 and cum[i] < d1 - 0.05:
+			out.append(points[i])
+	var finish: Dictionary = _sample(points, cum, d1)
+	out.append(finish.pos)
+	return out
 
 
 func _cumulative(points: PackedVector3Array) -> PackedFloat32Array:
@@ -513,13 +790,15 @@ func _offset_right(points: PackedVector3Array, offset: float) -> PackedVector3Ar
 			flat = Vector3.RIGHT
 		flat = flat.normalized()
 		var right := Vector3(-flat.z, 0.0, flat.x)
-		out.append(points[i] + right * offset)
+		var lifted: Vector3 = points[i] + right * offset
+		lifted.y = points[i].y
+		out.append(lifted)
 	return out
 
 
 func _project_on_polyline(point: Vector3, points: PackedVector3Array) -> Dictionary:
 	var best_d := INF
-	var best_p := points[0]
+	var best_p: Vector3 = points[0]
 	for i in range(points.size() - 1):
 		var projected := _project_on_segment(point, points[i], points[i + 1])
 		var d := _flat_distance(point, projected)
@@ -539,16 +818,7 @@ func _project_on_segment(point: Vector3, a: Vector3, b: Vector3) -> Vector3:
 
 func _point_on_segment(point: Vector3, a: Vector3, b: Vector3) -> bool:
 	var projected := _project_on_segment(point, a, b)
-	return _flat_distance(projected, point) <= 0.6 and _flat_distance(point, a) > 0.4 and _flat_distance(point, b) > 0.4
-
-
-func _segment_parameter(point: Vector3, a: Vector3, b: Vector3) -> float:
-	var ab := Vector2(b.x - a.x, b.z - a.z)
-	var ap := Vector2(point.x - a.x, point.z - a.z)
-	var denom := ab.length_squared()
-	if denom < 0.0001:
-		return 0.0
-	return ap.dot(ab) / denom
+	return _flat_distance(projected, point) <= 0.7 and _flat_distance(point, a) > 0.35 and _flat_distance(point, b) > 0.35
 
 
 func _segment_hit(a: Vector3, b: Vector3, c: Vector3, d: Vector3) -> Variant:
@@ -560,7 +830,7 @@ func _segment_hit(a: Vector3, b: Vector3, c: Vector3, d: Vector3) -> Variant:
 	var qp := Vector2(c.x - a.x, c.z - a.z)
 	var t := qp.cross(s) / denom
 	var u := qp.cross(r) / denom
-	if t <= 0.02 or t >= 0.98 or u <= 0.02 or u >= 0.98:
+	if t < -0.001 or t > 1.001 or u < -0.001 or u > 1.001:
 		return null
 	var point := Vector3(a.x + r.x * t, GROUND_Y, a.z + r.y * t)
 	return {"t": t, "point": point}
@@ -569,6 +839,11 @@ func _segment_hit(a: Vector3, b: Vector3, c: Vector3, d: Vector3) -> Variant:
 func _bezier(a: Vector3, b: Vector3, c: Vector3, t: float) -> Vector3:
 	var u := 1.0 - t
 	return a * u * u + b * 2.0 * u * t + c * t * t
+
+
+func _bezier_cubic(a: Vector3, b: Vector3, c: Vector3, d: Vector3, t: float) -> Vector3:
+	var u := 1.0 - t
+	return a * u * u * u + b * 3.0 * u * u * t + c * 3.0 * u * t * t + d * t * t * t
 
 
 func _xform(local: Vector3, center: Vector3, yaw: float) -> Vector3:

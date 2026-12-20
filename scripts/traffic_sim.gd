@@ -5,13 +5,14 @@ extends RefCounted
 ## and take turns through at-grade junctions. Bridge traffic ignores ground
 ## traffic because the height difference is large.
 
-const CAR_LEN := 4.4
-const MAX_SPEED := 14.0
-const RAMP_SPEED := 9.0
-const MAX_VEHICLES := 26
-const SPAWN_EVERY := 0.85
-const STOP_GAP := 7.0
-const CLEAR_GAP := 6.0
+const CAR_LEN := 4.6
+const MAX_SPEED := 13.5
+const RAMP_SPEED := 8.5
+const MAX_VEHICLES := 28
+const SPAWN_EVERY := 0.8
+const STOP_GAP := 8.0
+const CLEAR_GAP := 6.5
+const BLEND_DIST := 5.5
 
 var network: RoadNetwork
 var vehicles: Array = []
@@ -97,6 +98,9 @@ func _spawn() -> void:
 		"travelled": 0.0,
 		"pos": spawn_pos,
 		"tangent": spawn_tangent,
+		"blend": 0.0,
+		"blend_from": spawn_pos,
+		"blend_tangent": spawn_tangent,
 		"color": Color.from_hsv(_rng.randf(), 0.55, 0.92),
 	})
 	_next_id += 1
@@ -161,6 +165,9 @@ func _update_speeds(dt: float) -> void:
 		var vehicle: Dictionary = vehicle_variant
 		var lane: Dictionary = network.lanes[int(vehicle.lane)]
 		var limit: float = RAMP_SPEED if bool(lane.oneway) else MAX_SPEED
+		var curve: float = network.lane_curvature(int(vehicle.lane), float(vehicle.dist))
+		if curve > 0.08:
+			limit = minf(limit, lerpf(limit, 5.5, clampf(curve / 0.7, 0.0, 1.0)))
 		var target: float = limit
 		var remaining: float = float(lane.length) - float(vehicle.dist)
 
@@ -172,8 +179,8 @@ func _update_speeds(dt: float) -> void:
 			elif gap < 12.0:
 				target = minf(target, float(leader.speed) * clampf(gap / 10.0, 0.0, 1.0))
 
-		if remaining < 18.0:
-			target = minf(target, 7.0)
+		if remaining < 16.0 and _needs_control(int(lane.to)):
+			target = minf(target, 6.0)
 		if _must_yield(vehicle, remaining):
 			var stop_at: float = maxf(float(lane.length) - STOP_GAP, float(lane.length) * 0.45)
 			if float(vehicle.dist) >= stop_at - 0.4:
@@ -188,9 +195,9 @@ func _update_speeds(dt: float) -> void:
 
 		var speed: float = vehicle.speed
 		if speed < target:
-			vehicle.speed = minf(target, speed + 8.0 * dt)
+			vehicle.speed = minf(target, speed + 5.5 * dt)
 		else:
-			vehicle.speed = maxf(target, speed - 16.0 * dt)
+			vehicle.speed = maxf(target, speed - 11.0 * dt)
 
 
 func _must_yield(vehicle: Dictionary, remaining: float) -> bool:
@@ -320,10 +327,24 @@ func _move(dt: float) -> void:
 		vehicle.dist = float(vehicle.dist) + step_dist
 		vehicle.travelled = float(vehicle.travelled) + step_dist
 		if leaving:
+			vehicle.blend_from = vehicle.pos
+			vehicle.blend_tangent = vehicle.tangent
+			vehicle.blend = BLEND_DIST
 			vehicle.lane = next_lane_id
 			vehicle.next_lane = -1
 			vehicle.dist = next_dist
 		var pose_tangent: Vector3 = pose.tangent
+		var blend: float = float(vehicle.blend)
+		if blend > 0.0 and not leaving:
+			var t: float = 1.0 - clampf(blend / BLEND_DIST, 0.0, 1.0)
+			var from_pos: Vector3 = vehicle.blend_from
+			var from_tangent: Vector3 = vehicle.blend_tangent
+			pose_pos = from_pos.lerp(pose_pos, t)
+			pose_tangent = from_tangent.lerp(pose_tangent, t).normalized()
+			vehicle.blend = maxf(blend - step_dist, 0.0)
+		elif leaving:
+			pose_pos = vehicle.pos
+			pose_tangent = vehicle.tangent
 		vehicle.pos = pose_pos
 		vehicle.tangent = pose_tangent
 	if not finished.is_empty():

@@ -21,8 +21,18 @@ func _run() -> void:
 		failures.append("second road was not added")
 	if not scene.api_add_road(Vector3(-40, 0, 8), Vector3(30, 0, 8)):
 		failures.append("crossing road was not added")
-
+	if not scene.api_add_curve(Vector3(-70, 0, 28), Vector3(-36, 0, 48), Vector3(-62, 0, 46)):
+		failures.append("curved road was not added")
+	elif not scene.api_undo():
+		failures.append("undo did not remove the curved road")
+	if not scene.api_add_curve(Vector3(-70, 0, 28), Vector3(-36, 0, 48), Vector3(-62, 0, 46)):
+		failures.append("curved road was not added after undo")
+	if not scene.api_add_road(Vector3(-36, 0, 48), Vector3(-10, 0, 24)):
+		failures.append("curve did not join the existing network")
 	var stats: Dictionary = scene.api_stats()
+	if stats.components != 1:
+		failures.append("curved road stayed disconnected, components=%s" % stats.components)
+	stats = scene.api_stats()
 	if stats.edges < 3:
 		failures.append("expected a connected road network, edges=%s" % stats.edges)
 	if stats.components != 1:
