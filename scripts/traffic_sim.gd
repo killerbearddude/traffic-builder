@@ -10,8 +10,11 @@ const MAX_SPEED := 13.5
 const RAMP_SPEED := 8.5
 const MAX_VEHICLES := 28
 const SPAWN_EVERY := 0.8
-const STOP_GAP := 14.0
-const CLEAR_GAP := 4.0
+const STOP_GAP := 10.0
+const CLEAR_GAP := 2.8
+const FOLLOW_GAP := 7.0
+const HARD_GAP := 1.5
+const MIN_WORLD_GAP := 2.75
 const BLEND_DIST := 5.5
 
 var network: RoadNetwork
@@ -22,6 +25,7 @@ var _spawn_timer: float = 0.0
 var _next_id: int = 1
 var _holders: Dictionary = {}
 var _rng := RandomNumberGenerator.new()
+var _jam_timer: float = 0.0
 
 
 func setup(road_network: RoadNetwork) -> void:
@@ -35,6 +39,7 @@ func reset() -> void:
 	_holders.clear()
 	_spawn_timer = 0.2
 	_next_id = 1
+	_jam_timer = 0.0
 
 
 func step(dt: float) -> void:
@@ -49,6 +54,8 @@ func step(dt: float) -> void:
 	_update_speeds(dt)
 	_move(dt)
 	_release_finished_holders()
+	_update_holder_progress(dt)
+	_break_total_jam(dt)
 
 
 func stats() -> Dictionary:
@@ -95,6 +102,9 @@ func _spawn() -> void:
 		"speed": 6.0,
 		"next_lane": -1,
 		"holding": -1,
+		"stuck": 0.0,
+		"last_travelled": 0.0,
+		"exit_wait": 0.0,
 		"travelled": 0.0,
 		"pos": spawn_pos,
 		"tangent": spawn_tangent,
@@ -144,17 +154,24 @@ func _pick_next(lane: Dictionary) -> int:
 	var best_score := -INF
 	var pose: Dictionary = network.lane_pose(int(lane.id), float(lane.length))
 	var forward: Vector3 = pose.tangent
+	var by_lane := _vehicles_by_lane()
 	for option_variant in options:
 		var option_id: int = option_variant
 		var option: Dictionary = network.lanes[option_id]
 		var out_pose: Dictionary = network.lane_pose(option_id, minf(4.0, float(option.length)))
 		var out_tangent: Vector3 = out_pose.tangent
-		var score: float = forward.dot(out_tangent) + _rng.randf() * 0.35
+		var score: float = forward.dot(out_tangent) + _rng.randf() * 0.3
+		var occupancy := 0
+		if by_lane.has(option_id):
+			occupancy = by_lane[option_id].size()
+		score -= float(occupancy) * 0.8
+		if not _exit_clear(option_id):
+			score -= 1.6
 		if score > best_score:
 			best_score = score
 			best = option_id
 	# Keep some turning so ramps and the arterial actually get used.
-	if options.size() > 1 and _rng.randf() < 0.38:
+	if options.size() > 1 and _rng.randf() < 0.22:
 		return int(options[_rng.randi_range(0, options.size() - 1)])
 	return best
 
@@ -170,13 +187,13 @@ func _update_speeds(dt: float) -> void:
 			limit = minf(limit, lerpf(limit, 5.5, clampf(curve / 0.7, 0.0, 1.0)))
 		var target: float = limit
 		var remaining: float = float(lane.length) - float(vehicle.dist)
+		var clearing := int(vehicle.holding) != -1
 
 		var leader: Dictionary = _leader(vehicle, by_lane)
 		if not leader.is_empty():
 			var gap: float = float(leader.gap) - CAR_LEN
-			var clearing := int(vehicle.holding) != -1
-			var hard_gap := 1.6 if clearing else 1.4
-			var follow_gap := 3.2 if clearing else 12.0
+			var hard_gap := 1.45 if clearing else HARD_GAP
+			var follow_gap := 3.2 if clearing else FOLLOW_GAP
 			if gap < hard_gap:
 				target = 0.0
 			elif gap < follow_gap:
@@ -184,14 +201,23 @@ func _update_speeds(dt: float) -> void:
 				if clearing and float(leader.speed) < 0.4 and gap > 2.2:
 					target = maxf(target, 3.0)
 
-		if remaining < 22.0 and _needs_control(int(lane.to)):
-			target = minf(target, 6.0)
+		if remaining < 18.0 and _needs_control(int(lane.to)):
+			target = minf(target, 7.5 if clearing else 6.0)
 		if _must_yield(vehicle, remaining):
-			var stop_at: float = maxf(float(lane.length) - STOP_GAP, float(lane.length) * 0.45)
-			if float(vehicle.dist) >= stop_at - 0.4:
+			var stop_at: float = maxf(float(lane.length) - STOP_GAP, float(lane.length) * 0.5)
+			if float(vehicle.dist) >= stop_at - 0.35:
 				target = 0.0
 			else:
-				target = minf(target, 3.0)
+				target = minf(target, 3.5)
+			if int(vehicle.next_lane) != -1 and not _exit_clear(int(vehicle.next_lane)):
+				vehicle.exit_wait = float(vehicle.get("exit_wait", 0.0)) + dt
+				if float(vehicle.exit_wait) > 1.4:
+					vehicle.next_lane = _pick_next(lane)
+					vehicle.exit_wait = 0.0
+			else:
+				vehicle.exit_wait = 0.0
+		else:
+			vehicle.exit_wait = 0.0
 
 		var proximity: float = _proximity_limit(vehicle)
 		target = minf(target, proximity)
@@ -200,7 +226,7 @@ func _update_speeds(dt: float) -> void:
 
 		var speed: float = vehicle.speed
 		if speed < target:
-			vehicle.speed = minf(target, speed + 5.5 * dt)
+			vehicle.speed = minf(target, speed + 6.0 * dt)
 		else:
 			vehicle.speed = maxf(target, speed - 11.0 * dt)
 
@@ -233,8 +259,29 @@ func _must_yield(vehicle: Dictionary, remaining: float) -> bool:
 				_holders.erase(int(vehicle.holding))
 		_holders[node_id] = vehicle.id
 		vehicle.holding = node_id
+		vehicle.stuck = 0.0
+		vehicle.last_travelled = float(vehicle.travelled)
 		return false
 	return false
+
+
+func _update_holder_progress(dt: float) -> void:
+	for vehicle_variant in vehicles:
+		var vehicle: Dictionary = vehicle_variant
+		if int(vehicle.holding) == -1:
+			vehicle.stuck = 0.0
+			vehicle.last_travelled = float(vehicle.travelled)
+			continue
+		var travelled: float = float(vehicle.travelled)
+		if travelled <= float(vehicle.get("last_travelled", travelled)) + 0.02:
+			vehicle.stuck = float(vehicle.get("stuck", 0.0)) + dt
+		else:
+			vehicle.stuck = 0.0
+		vehicle.last_travelled = travelled
+		if float(vehicle.stuck) > 0.85:
+			_holders.erase(int(vehicle.holding))
+			vehicle.holding = -1
+			vehicle.stuck = 0.0
 
 
 func _needs_control(node_id: int) -> bool:
@@ -250,7 +297,11 @@ func _needs_control(node_id: int) -> bool:
 func _exit_clear(lane_id: int) -> bool:
 	for vehicle_variant in vehicles:
 		var vehicle: Dictionary = vehicle_variant
-		if int(vehicle.lane) == lane_id and float(vehicle.dist) < CAR_LEN + 6.5:
+		if int(vehicle.lane) != lane_id:
+			continue
+		if float(vehicle.dist) < CAR_LEN + 3.2:
+			return false
+		if float(vehicle.dist) < CAR_LEN + 5.5 and float(vehicle.speed) >= 2.5:
 			return false
 	return true
 
@@ -302,22 +353,23 @@ func _proximity_limit(vehicle: Dictionary) -> float:
 
 
 func _shares_path(vehicle: Dictionary, other: Dictionary) -> bool:
+	# Only brake for cars that actually share a lane path. Cross traffic is
+	# handled by junction holders; treating every nearby car as a leader was
+	# freezing whole approaches while distance still crept up.
 	if int(vehicle.lane) == int(other.lane):
 		return true
 	if int(vehicle.next_lane) != -1 and int(vehicle.next_lane) == int(other.lane):
 		return true
-	# The car crossing a junction may pass cars that are waiting to enter that same junction.
-	# It still yields to cars on other roads, and waiting cars still brake for nearby traffic.
-	if int(vehicle.holding) != -1:
-		if int(other.lane) == int(vehicle.lane):
+	if int(other.next_lane) != -1 and int(other.next_lane) == int(vehicle.lane):
+		var other_lane: Dictionary = network.lanes[int(other.lane)]
+		if float(other_lane.length) - float(other.dist) <= STOP_GAP + 4.0:
 			return true
-		if int(vehicle.next_lane) != -1 and int(other.lane) == int(vehicle.next_lane):
-			return true
-		# Nearby junction holders take turns so they do not drive through each other.
-		if int(other.holding) != -1 and int(other.holding) != int(vehicle.holding):
-			return int(vehicle.id) > int(other.id)
-		return false
-	return true
+	if int(vehicle.next_lane) != -1 and int(vehicle.next_lane) == int(other.next_lane):
+		return true
+	# Nearby junction holders take turns so they do not drive through each other.
+	if int(vehicle.holding) != -1 and int(other.holding) != -1 and int(vehicle.holding) != int(other.holding):
+		return int(vehicle.id) > int(other.id)
+	return false
 
 
 func _held_by_stopped_cross_traffic(vehicle: Dictionary) -> bool:
@@ -352,12 +404,22 @@ func _waiting_for_junction(vehicle: Dictionary, node_id: int) -> bool:
 
 func _move(dt: float) -> void:
 	var finished: Array = []
+	var by_lane := _vehicles_by_lane()
 	var order: Array = vehicles.duplicate()
 	order.sort_custom(func(a: Dictionary, b: Dictionary) -> bool: return int(a.id) < int(b.id))
 	for vehicle_variant in order:
 		var vehicle: Dictionary = vehicle_variant
 		var lane: Dictionary = network.lanes[int(vehicle.lane)]
 		var step_dist: float = float(vehicle.speed) * dt
+		var leader: Dictionary = _leader(vehicle, by_lane)
+		if not leader.is_empty():
+			var room: float = float(leader.gap) - CAR_LEN - HARD_GAP
+			if room <= 0.0:
+				vehicle.speed = 0.0
+				continue
+			step_dist = minf(step_dist, room)
+		if step_dist <= 0.0001:
+			continue
 		var next_lane_id: int = int(vehicle.lane)
 		var next_dist: float = float(vehicle.dist) + step_dist
 		var leaving := false
@@ -407,19 +469,54 @@ func _position_blocked(vehicle: Dictionary, next_pos: Vector3) -> bool:
 		if absf(other_pos.y - next_pos.y) > 2.0:
 			continue
 		var same_lane := int(other.lane) == int(vehicle.lane) or int(other.lane) == next_lane_id
-		if int(vehicle.holding) != -1 and not same_lane:
+		var path_related := same_lane or _shares_path(vehicle, other)
+		var current_pos: Vector3 = vehicle.pos
+		var now_gap := current_pos.distance_to(other_pos)
+		var next_gap := next_pos.distance_to(other_pos)
+		# Holders may pass stopped waiters, but never closer than the hard floor.
+		if int(vehicle.holding) != -1 and not same_lane and next_gap >= MIN_WORLD_GAP:
 			if int(other.holding) == -1 or int(other.holding) == int(vehicle.holding) or int(vehicle.id) < int(other.id):
 				continue
 		if same_lane and int(other.lane) == int(vehicle.lane) and float(other.dist) + 0.2 < float(vehicle.dist):
 			continue
-		var current_pos: Vector3 = vehicle.pos
-		var now_gap := current_pos.distance_to(other_pos)
-		var next_gap := next_pos.distance_to(other_pos)
-		if next_gap < 3.2 and next_gap <= now_gap + 0.01:
-			if not same_lane and float(other.speed) < 0.3 and float(vehicle.speed) < 0.3 and int(vehicle.id) < int(other.id) and next_gap >= now_gap:
-				continue
+		var hard_block := next_gap < MIN_WORLD_GAP
+		var soft_block := path_related and next_gap < 3.2
+		if (hard_block or soft_block) and next_gap < now_gap - 0.001:
+			return true
+		if hard_block and next_gap <= now_gap + 0.01 and int(vehicle.id) > int(other.id):
 			return true
 	return false
+
+
+func _break_total_jam(dt: float) -> void:
+	if vehicles.is_empty():
+		_jam_timer = 0.0
+		return
+	var moving := 0
+	for vehicle_variant in vehicles:
+		var vehicle: Dictionary = vehicle_variant
+		if float(vehicle.speed) > 0.4:
+			moving += 1
+	# One creeping car still counts as jammed on this dense network.
+	if moving >= 2:
+		_jam_timer = 0.0
+		return
+	_jam_timer += dt
+	if _jam_timer < 1.1:
+		return
+	# Keep junction control, but clear frozen reservations so traffic can restart.
+	_holders.clear()
+	for vehicle_variant in vehicles:
+		var vehicle: Dictionary = vehicle_variant
+		vehicle.holding = -1
+		vehicle.stuck = 0.0
+		var lane: Dictionary = network.lanes[int(vehicle.lane)]
+		var remaining: float = float(lane.length) - float(vehicle.dist)
+		if int(vehicle.next_lane) != -1 and not _exit_clear(int(vehicle.next_lane)):
+			vehicle.next_lane = _pick_next(lane)
+		if remaining > 3.0 and (int(vehicle.next_lane) == -1 or _exit_clear(int(vehicle.next_lane))):
+			vehicle.speed = maxf(float(vehicle.speed), 3.5)
+	_jam_timer = 0.0
 
 
 func _release_finished_holders() -> void:
