@@ -776,31 +776,103 @@ func _smooth_path_kinks() -> void:
 		var path_dir: Vector3
 		var bend0 := true
 		var bend1 := true
-		if score0 >= score1:
+		# Curve→connector (neither arm axis-locked): share one through-axis and soften
+		# BOTH tips so the curb has no hard corner at the join.
+		if axis0 < 0.8 and axis1 < 0.8 and path_dot > 0.85:
+			path_dir = (-t0 + t1)
+			if path_dir.length() < 0.001:
+				path_dir = t1
+			else:
+				path_dir = path_dir.normalized()
+			bend0 = true
+			bend1 = true
+		elif score0 >= score1:
 			path_dir = -t0
 			bend0 = false
 		else:
 			path_dir = t1
 			bend1 = false
 		# Only bend an arm when aim stays nearly aligned with travel into the node.
-		if bend0 and path_dir.dot(-t0) < 0.82:
+		if bend0 and path_dir.dot(-t0) < 0.75:
 			bend0 = false
-		if bend1 and (-path_dir).dot(-t1) < 0.82:
+		if bend1 and (-path_dir).dot(-t1) < 0.75:
 			bend1 = false
 		# Longer blend on near-collinear joins so the bent arm does not re-kink
 		# where the cubic meets the untouched body.
-		var blend := 30.0 if path_dot < 0.85 else (26.0 if path_dot < 0.97 else 24.0)
+		var blend := 32.0 if path_dot < 0.85 else (28.0 if path_dot < 0.97 else 26.0)
 		if bend0:
 			_blend_edge_end(e0, int(node.id), path_dir, blend)
-			_pin_edge_end_tangent(e0, int(node.id), path_dir, 10.0)
+			_pin_edge_end_tangent(e0, int(node.id), path_dir, 12.0)
 		else:
 			_pin_edge_end_tangent(e0, int(node.id), -t0, 2.0)
 		if bend1:
 			_blend_edge_end(e1, int(node.id), -path_dir, blend)
-			_pin_edge_end_tangent(e1, int(node.id), -path_dir, 10.0)
+			_pin_edge_end_tangent(e1, int(node.id), -path_dir, 12.0)
 		else:
 			_pin_edge_end_tangent(e1, int(node.id), -t1, 2.0)
 	_smooth_polyline_body_kinks()
+	_ease_collinear_tip_curvature()
+
+
+func _ease_collinear_tip_curvature() -> void:
+	# Spread residual curvature into a longer tip so curb offsets do not hard-corner.
+	for node_variant in nodes:
+		var node: Dictionary = node_variant
+		if node.edges.size() != 2:
+			continue
+		var e0: Dictionary = _edge(int(node.edges[0]))
+		var e1: Dictionary = _edge(int(node.edges[1]))
+		if e0.is_empty() or e1.is_empty():
+			continue
+		if bool(e0.interchange) or bool(e1.interchange):
+			continue
+		var t0 := _tangent_out(e0, int(node.id))
+		var t1 := _tangent_out(e1, int(node.id))
+		if t0.length() < 0.001 or t1.length() < 0.001:
+			continue
+		if (-t0).dot(t1) < 0.85:
+			continue
+		_laplacian_tip(e0, int(node.id), 22.0, 7)
+		_laplacian_tip(e1, int(node.id), 22.0, 7)
+
+
+func _laplacian_tip(edge: Dictionary, node_id: int, tip_len: float, passes: int) -> void:
+	var pts: PackedVector3Array = edge.points
+	if pts.size() < 6:
+		return
+	var at_start := int(edge.a) == node_id
+	for _p in range(passes):
+		var next_pts: PackedVector3Array = pts.duplicate()
+		var remaining: float = tip_len
+		if at_start:
+			for i in range(1, pts.size() - 1):
+				if remaining <= 0.0:
+					break
+				var prev: Vector3 = pts[i - 1]
+				var cur: Vector3 = pts[i]
+				var nxt: Vector3 = pts[i + 1]
+				var mid: Vector3 = (prev + nxt) * 0.5
+				mid.y = cur.y
+				next_pts[i] = cur.lerp(mid, 0.55)
+				remaining -= cur.distance_to(nxt)
+		else:
+			for i in range(pts.size() - 2, 0, -1):
+				if remaining <= 0.0:
+					break
+				var prev2: Vector3 = pts[i - 1]
+				var cur2: Vector3 = pts[i]
+				var nxt2: Vector3 = pts[i + 1]
+				var mid2: Vector3 = (prev2 + nxt2) * 0.5
+				mid2.y = cur2.y
+				next_pts[i] = cur2.lerp(mid2, 0.55)
+				remaining -= cur2.distance_to(prev2)
+		pts = next_pts
+	# Keep the exact node tip pinned.
+	if at_start:
+		pts[0] = _node(node_id).pos
+	else:
+		pts[pts.size() - 1] = _node(node_id).pos
+	edge.points = _resample(pts, SAMPLE)
 
 
 func _smooth_polyline_body_kinks() -> void:
@@ -813,7 +885,7 @@ func _smooth_polyline_body_kinks() -> void:
 		if pts.size() < 5:
 			continue
 		var changed: bool = false
-		for _pass in range(2):
+		for _pass in range(4):
 			for i in range(2, pts.size() - 2):
 				var prev: Vector3 = pts[i] - pts[i - 1]
 				var next: Vector3 = pts[i + 1] - pts[i]
@@ -823,12 +895,12 @@ func _smooth_polyline_body_kinks() -> void:
 					continue
 				a = a.normalized()
 				b = b.normalized()
-				if a.dot(b) >= 0.97:
+				if a.dot(b) >= 0.985:
 					continue
 				# Pull the corner toward the chord; keep height.
 				var smoothed: Vector3 = (pts[i - 1] + pts[i + 1]) * 0.5
 				smoothed.y = pts[i].y
-				pts[i] = pts[i].lerp(smoothed, 0.65)
+				pts[i] = pts[i].lerp(smoothed, 0.7)
 				changed = true
 		if changed:
 			edge.points = _resample(pts, SAMPLE)
