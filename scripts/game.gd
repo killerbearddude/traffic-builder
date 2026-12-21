@@ -569,28 +569,220 @@ func _road_mesh(edge: Dictionary, selected: bool = false) -> Node3D:
 	var skip_curb := bool(edge.oneway) and (
 		_node_has_acute_corner(_node_of(int(edge.a))) or _node_has_acute_corner(_node_of(int(edge.b)))
 	)
-	# Narrow left/right edge curbs everywhere so junction returns can meet them without
-	# full-width underlay end-caps forming sharp miters / stepped joins.
+	# Edge curbs are the road's own shoulders. At orthogonal junctions they continue
+	# around the corner (same polyline) — never a separate crescent decoration.
 	if not skip_curb and curb_pts.size() >= 2:
 		var curb_color := Color(0.40, 0.38, 0.34)
 		var curb_w := (shoulder_w - asphalt_w) * 0.5
 		var curb_off := (asphalt_w + curb_w) * 0.5
-		root.add_child(_mesh_instance(_edge_line(curb_pts, curb_off, curb_w, -0.02), curb_color, 0.92))
-		root.add_child(_mesh_instance(_edge_line(curb_pts, -curb_off, curb_w, -0.02), curb_color, 0.92))
-	root.add_child(_mesh_instance(_ribbon(asphalt_pts, asphalt_w, 0.0), asphalt, 0.88))
+		var left_path := _curb_path_with_corners(edge, curb_pts, -curb_off)
+		var right_path := _curb_path_with_corners(edge, curb_pts, curb_off)
+		if left_path.size() >= 2:
+			root.add_child(_mesh_instance(_ribbon_simple(left_path, curb_w, 0.03), curb_color, 0.92))
+		if right_path.size() >= 2:
+			root.add_child(_mesh_instance(_ribbon_simple(right_path, curb_w, 0.03), curb_color, 0.92))
+	# Through-stitched strips use simple rights — mitres spike into green notches at the join.
+	var through_join := _is_collinear_through(_node_of(int(edge.a))) or _is_collinear_through(_node_of(int(edge.b)))
+	if through_join:
+		root.add_child(_mesh_instance(_ribbon_simple(asphalt_pts, asphalt_w, 0.0), asphalt, 0.88))
+	else:
+		root.add_child(_mesh_instance(_ribbon(asphalt_pts, asphalt_w, 0.0), asphalt, 0.88))
 	# White edge lines flare into multi-way mouths and read as X / V trash — skip them there.
+	# Also skip on collinear through-joins so lane markings don't advertise the seam.
 	var skip_edge_lines := _node_degree(int(edge.a)) >= 3 or _node_degree(int(edge.b)) >= 3
 	skip_edge_lines = skip_edge_lines or _node_has_acute_corner(_node_of(int(edge.a))) or _node_has_acute_corner(_node_of(int(edge.b)))
+	skip_edge_lines = skip_edge_lines or through_join
 	if mark_pts.size() >= 2 and _polyline_length(mark_pts) > 4.0:
 		if not skip_edge_lines:
 			var edge_off := asphalt_w * 0.5 - 0.2
 			root.add_child(_mesh_instance(_edge_line(mark_pts, edge_off, 0.14, 0.034), Color(0.93, 0.93, 0.90), 0.4, true))
 			root.add_child(_mesh_instance(_edge_line(mark_pts, -edge_off, 0.14, 0.034), Color(0.93, 0.93, 0.90), 0.4, true))
-		if oneway:
-			root.add_child(_mesh_instance(_dashed(mark_pts, 0.11, 0.04), Color(0.93, 0.93, 0.90), 0.4, true))
-		else:
-			root.add_child(_mesh_instance(_dashed(mark_pts, 0.13, 0.04), Color(0.94, 0.80, 0.18), 0.4, true))
+		# Skip dashes across through-joins too — broken dashes read as a kink.
+		if not through_join:
+			if oneway:
+				root.add_child(_mesh_instance(_dashed(mark_pts, 0.11, 0.04), Color(0.93, 0.93, 0.90), 0.4, true))
+			else:
+				root.add_child(_mesh_instance(_dashed(mark_pts, 0.13, 0.04), Color(0.94, 0.80, 0.18), 0.4, true))
 	return root
+
+
+func _visual_through_points(edge: Dictionary, for_curb: bool) -> PackedVector3Array:
+	# For deg-2 collinear nodes, stitch a short run of the neighbor centerline so the
+	# two ribbons share one continuous strip across the join.
+	var pts: PackedVector3Array = _visual_edge_points(edge, for_curb)
+	if pts.size() < 2:
+		return pts
+	pts = _stitch_through_neighbor(pts, edge, int(edge.a), true, for_curb)
+	pts = _stitch_through_neighbor(pts, edge, int(edge.b), false, for_curb)
+	return pts
+
+
+func _stitch_through_neighbor(
+	pts: PackedVector3Array, edge: Dictionary, node_id: int, at_start: bool, for_curb: bool
+) -> PackedVector3Array:
+	var node: Dictionary = _node_of(node_id)
+	if not _is_collinear_through(node):
+		return pts
+	var other_id := -1
+	for eid in node.edges:
+		if int(eid) != int(edge.id):
+			other_id = int(eid)
+			break
+	if other_id < 0:
+		return pts
+	var other: Dictionary = _edge_of(other_id)
+	if other.is_empty() or bool(other.oneway) != bool(edge.oneway):
+		return pts
+	# Only the lower-id edge owns the stitch so the join isn't double-drawn.
+	if int(edge.id) > other_id:
+		return pts
+	var other_pts: PackedVector3Array = other.points
+	if other_pts.size() < 2:
+		return pts
+	# Walk away from the shared node along the neighbor for ~12m.
+	var from_other_start := int(other.a) == node_id
+	var chain := PackedVector3Array()
+	var remaining := 12.0
+	if from_other_start:
+		for i in range(other_pts.size() - 1):
+			var a: Vector3 = other_pts[i]
+			var b: Vector3 = other_pts[i + 1]
+			chain.append(a)
+			remaining -= a.distance_to(b)
+			if remaining <= 0.0:
+				chain.append(b)
+				break
+			if i == other_pts.size() - 2:
+				chain.append(b)
+	else:
+		for i in range(other_pts.size() - 1, 0, -1):
+			var a2: Vector3 = other_pts[i]
+			var b2: Vector3 = other_pts[i - 1]
+			chain.append(a2)
+			remaining -= a2.distance_to(b2)
+			if remaining <= 0.0:
+				chain.append(b2)
+				break
+			if i == 1:
+				chain.append(b2)
+	if chain.size() < 2:
+		return pts
+	var out := PackedVector3Array()
+	if at_start:
+		# Neighbor chain is node→away; reverse so path runs away→node then into edge.
+		for i in range(chain.size() - 1, 0, -1):
+			out.append(chain[i])
+		for p in pts:
+			out.append(p)
+	else:
+		for p2 in pts:
+			out.append(p2)
+		for i in range(1, chain.size()):
+			out.append(chain[i])
+	return out if out.size() >= 2 else pts
+
+
+func _curb_path_with_corners(edge: Dictionary, curb_pts: PackedVector3Array, offset: float) -> PackedVector3Array:
+	# Offset the trimmed centerline, then continue around orthogonal junction corners
+	# as part of this same curb path (no separate decoration mesh).
+	var path := _offset(curb_pts, offset)
+	if path.size() < 2:
+		return path
+	path = _extend_curb_around_ortho_corner(path, edge, offset, true)
+	path = _extend_curb_around_ortho_corner(path, edge, offset, false)
+	return path
+
+
+func _extend_curb_around_ortho_corner(
+	path: PackedVector3Array, edge: Dictionary, offset: float, at_start: bool
+) -> PackedVector3Array:
+	# Only outward-RIGHT owns the full CCW corner arc (tip_a → tip_b) in the grass
+	# quadrant — never a half-arc that tracks along an adjoining arm.
+	var node_id := int(edge.a) if at_start else int(edge.b)
+	var node: Dictionary = _node_of(node_id)
+	if not _node_wants_ortho_fillets(node):
+		return path
+	var approaches := _junction_approaches(node)
+	if approaches.size() < 2:
+		return path
+	var idx := -1
+	for i in range(approaches.size()):
+		if int(approaches[i].edge_id) == int(edge.id):
+			idx = i
+			break
+	if idx < 0:
+		return path
+	var offset_is_outward_right := (offset > 0.0) if at_start else (offset < 0.0)
+	if not offset_is_outward_right:
+		return path
+	var ap: Dictionary = approaches[idx]
+	var next: Dictionary = approaches[(idx + 1) % approaches.size()]
+	var ah := _asphalt_half_for_node(node)
+	var return_r := 2.8
+	var asphalt_r := clampf(return_r - 1.0, 1.6, 2.5)
+	var curb_off := absf(offset)
+	var inset := ah - asphalt_r
+	var mid_r := maxf(curb_off - inset, 1.2)
+	var c := Vector2(node.pos.x, node.pos.z)
+	var dir := Vector2(ap.dir.x, ap.dir.z).normalized()
+	var right := Vector2(ap.right.x, ap.right.z).normalized()
+	var next_dir := Vector2(next.dir.x, next.dir.z).normalized()
+	var next_right := Vector2(next.right.x, next.right.z).normalized()
+	var tip_a := c + dir * inset + right * curb_off
+	var tip_b := c + next_dir * inset - next_right * curb_off
+	var fc := c + dir * inset + right * inset
+	var v0 := tip_a - fc
+	var v1 := tip_b - fc
+	if v0.length() < 0.05 or v1.length() < 0.05:
+		return path
+	var a0 := atan2(v0.y, v0.x)
+	var a1 := atan2(v1.y, v1.x)
+	var delta := a1 - a0
+	while delta > PI:
+		delta -= TAU
+	while delta < -PI:
+		delta += TAU
+	var mid_ang := a0 + delta * 0.5
+	var mid_pt := fc + Vector2(cos(mid_ang), sin(mid_ang)) * mid_r
+	if (mid_pt - c).length() < (tip_a - c).length() * 0.9:
+		delta = delta - TAU if delta > 0.0 else delta + TAU
+	if absf(delta) < 0.08 or absf(delta) > PI + 0.2:
+		return path
+	var arc := PackedVector3Array()
+	var steps := 16
+	for s_i in range(steps + 1):
+		var u := float(s_i) / float(steps)
+		var ang := a0 + delta * u
+		var p := fc + Vector2(cos(ang), sin(ang)) * mid_r
+		arc.append(Vector3(p.x, node.pos.y, p.y))
+	var tip3 := Vector3(tip_a.x, node.pos.y, tip_a.y)
+	var out := PackedVector3Array()
+	if at_start:
+		for i in range(arc.size() - 1, -1, -1):
+			out.append(arc[i])
+		var start_i := 0
+		while start_i < path.size():
+			var pth: Vector3 = path[start_i]
+			if Vector2(pth.x - tip_a.x, pth.z - tip_a.y).length() < 0.35:
+				start_i += 1
+				continue
+			break
+		for i in range(start_i, path.size()):
+			out.append(path[i])
+	else:
+		var end_i := path.size()
+		while end_i > 0:
+			var pth2: Vector3 = path[end_i - 1]
+			if Vector2(pth2.x - tip_a.x, pth2.z - tip_a.y).length() < 0.35:
+				end_i -= 1
+				continue
+			break
+		for i in range(end_i):
+			out.append(path[i])
+		out.append(tip3)
+		for i in range(1, arc.size()):
+			out.append(arc[i])
+	return out if out.size() >= 2 else path
 
 
 func _node_degree(node_id: int) -> int:
@@ -618,8 +810,8 @@ func _join_inset_for_node(node_id: int, edge_id: int, for_curb: bool) -> float:
 	if edge_ids.size() < 2:
 		return 0.0
 	if _is_collinear_through(node):
-		# Extra overlap hides residual path-kink wedges at curve→road joins.
-		return -1.1 if for_curb else -1.6
+		# Overlap both ribbons through the join (shared tangent from path smoothing).
+		return -1.2 if for_curb else -1.8
 	var mouth := _crossing_half_width(node, edge_id)
 	var acute := _node_has_acute_corner(node)
 	if acute:
@@ -628,14 +820,11 @@ func _join_inset_for_node(node_id: int, edge_id: int, for_curb: bool) -> float:
 		if for_curb:
 			return mouth + 3.2
 		return -1.35
-	# Axis-aligned orthogonal: both stop at the pad corner-arc tangents.
-	if _node_wants_axis_fillets(node):
+	# Orthogonal: both stop at pad corner-arc tangents; owning curb path wraps the corner.
+	if _node_wants_ortho_fillets(node):
 		var ah := _asphalt_half_for_node(node)
 		var return_r := 2.8
-		# Tangent of asphalt rounded corner: ah - asphalt_r, asphalt_r = return_r - curb_w.
 		var asphalt_r := clampf(return_r - 1.0, 1.6, 2.5)
-		if for_curb:
-			return maxf(ah - asphalt_r, 0.4)
 		return maxf(ah - asphalt_r, 0.4)
 	if for_curb:
 		return mouth + 0.15
@@ -643,7 +832,8 @@ func _join_inset_for_node(node_id: int, edge_id: int, for_curb: bool) -> float:
 
 
 func _node_wants_ortho_fillets(node: Dictionary) -> bool:
-	# Used by road mesh to pick edge-curb style; axis fillets are the only pad case.
+	# Road-owned curb wraps only on axis-aligned ortho (review crossing). Rotated
+	# diamond arterials keep rounded asphalt pads without curb-wrap experiments.
 	return _node_wants_axis_fillets(node)
 
 
@@ -658,6 +848,31 @@ func _node_wants_axis_fillets(node: Dictionary) -> bool:
 		if absf(d.x) > 0.25 and absf(d.y) > 0.25:
 			return false
 	return true
+
+
+func _junction_frame(approaches: Array) -> Dictionary:
+	# Local e0/e1 frame for rounded pads on rotated orthogonal junctions.
+	var e0 := Vector2()
+	var e1 := Vector2()
+	for approach_variant in approaches:
+		var d := Vector2(approach_variant.dir.x, approach_variant.dir.z).normalized()
+		if e0.length() < 0.1:
+			e0 = d
+			continue
+		if absf(d.dot(e0)) < 0.35:
+			e1 = d
+			break
+	if e1.length() < 0.1:
+		e1 = Vector2(-e0.y, e0.x)
+	e0 = e0.normalized()
+	e1 = (e1 - e0 * e1.dot(e0))
+	if e1.length() < 0.1:
+		e1 = Vector2(-e0.y, e0.x)
+	else:
+		e1 = e1.normalized()
+	if e0.x * e1.y - e0.y * e1.x < 0.0:
+		e1 = -e1
+	return {"e0": e0, "e1": e1}
 
 
 func _shoulder_half_for_node(node: Dictionary) -> float:
@@ -797,52 +1012,20 @@ func _junction(node: Dictionary) -> Node3D:
 		var ap: Dictionary = approach_variant
 		asphalt_half = maxf(asphalt_half, float(ap.asphalt_half))
 		shoulder_half = maxf(shoulder_half, float(ap.shoulder_half))
-	var axis_ok := true
-	for approach_variant2 in approaches:
-		var d2 := Vector2(approach_variant2.dir.x, approach_variant2.dir.z).normalized()
-		if absf(d2.x) > 0.25 and absf(d2.y) > 0.25:
-			axis_ok = false
-			break
-	# Axis-aligned orthogonal: rounded asphalt pad only. Edge curbs stop at the pad
-	# flats; corner cream comes from short arcs that start on those curb tips.
-	if axis_ok and _approaches_are_orthogonal(approaches):
+	# Orthogonal (axis or rotated): rounded asphalt pad only. Corner curbs are owned
+	# by each road's edge-curb polyline in `_road_mesh` — never separate crescents.
+	if _approaches_are_orthogonal(approaches):
 		var return_r := 2.8
 		var asphalt_r := clampf(return_r - (shoulder_half - asphalt_half), 1.6, 2.5)
+		var frame: Dictionary = _junction_frame(approaches)
 		var asphalt_outline := _rounded_box_ccw(
-			Vector2(pos.x, pos.z), Vector2(1, 0), Vector2(0, 1), asphalt_half, asphalt_r
+			Vector2(pos.x, pos.z), frame.e0, frame.e1, asphalt_half, asphalt_r
 		)
 		var pad := _mesh_instance(_filled_polygon_2d(asphalt_outline, pos.y + 0.008), asphalt_color, 0.88)
 		pad.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		root.add_child(pad)
-		# Continuous cream along the rounded pad outline (outer offset by curb width).
-		# A full ring would cross lane mouths; instead only emit the four corner arcs
-		# whose endpoints are exactly the edge-curb tips (same tangent points).
-		var curb_w := shoulder_half - asphalt_half
-		var t := asphalt_half - asphalt_r
-		# Edge curbs sit at lateral offset (asphalt_half + curb_w/2); match that here.
-		var mid_r := asphalt_r + curb_w * 0.5
-		var steps := 12
-		var corners: Array = [
-			{"s0": 1.0, "s1": -1.0, "a0": -PI * 0.5, "a1": 0.0},
-			{"s0": 1.0, "s1": 1.0, "a0": 0.0, "a1": PI * 0.5},
-			{"s0": -1.0, "s1": 1.0, "a0": PI * 0.5, "a1": PI},
-			{"s0": -1.0, "s1": -1.0, "a0": PI, "a1": PI * 1.5},
-		]
-		var c2 := Vector2(pos.x, pos.z)
-		for corner_variant in corners:
-			var corner: Dictionary = corner_variant
-			var fc := c2 + Vector2(float(corner.s0) * t, float(corner.s1) * t)
-			var mid := PackedVector3Array()
-			for s_i in range(steps + 1):
-				var u := float(s_i) / float(steps)
-				var ang := lerpf(float(corner.a0), float(corner.a1), u)
-				var p := fc + Vector2(cos(ang), sin(ang)) * mid_r
-				mid.append(Vector3(p.x, pos.y, p.y))
-			var rim := _mesh_instance(_ribbon(mid, curb_w, 0.02), Color(0.40, 0.38, 0.34), 0.92)
-			rim.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-			root.add_child(rim)
 		return root
-	# Acute / rotated / other: ribbon overlap (+ acute pad). No cream fans.
+	# Other: ribbon overlap. No cream fans.
 	return root
 
 
@@ -1127,6 +1310,10 @@ func _acute_merge_pad_2d(center: Vector3, approaches: Array) -> PackedVector2Arr
 		var mouth := c + dir * maxf(float(approach.inset) * 0.85, 1.6)
 		pts.append(mouth - right * half)
 		pts.append(mouth + right * half)
+		# Reach farther along each approach so the pad covers taper notches.
+		var far := c + dir * maxf(float(approach.inset) + 4.5, 5.5)
+		pts.append(far - right * half * 0.92)
+		pts.append(far + right * half * 0.92)
 	var hull: PackedVector2Array = Geometry2D.convex_hull(pts)
 	return hull if hull.size() >= 3 else pts
 
@@ -1351,6 +1538,8 @@ func _square_polyline_ends(points: PackedVector3Array, edge: Dictionary, for_cur
 
 
 func _square_one_end(points: PackedVector3Array, node_id: int, edge_id: int, at_start: bool, for_curb: bool, extra_inset: float = 0.0) -> PackedVector3Array:
+	# Cap the ribbon at the mouth without inserting a reverse support segment.
+	# A backtracking support→mouth tip flips `_rights` / `_offset` side and breaks curbs.
 	var node: Dictionary = _node_of(node_id)
 	if node.is_empty() or node.edges.size() < 2:
 		return points
@@ -1374,12 +1563,9 @@ func _square_one_end(points: PackedVector3Array, node_id: int, edge_id: int, at_
 	flat = flat.normalized()
 	var mouth: Vector3 = node.pos + flat * inset
 	mouth.y = points[0].y if at_start else points[points.size() - 1].y
-	var support: Vector3 = mouth - flat * 1.25
-	support.y = mouth.y
 	var out := PackedVector3Array()
 	if at_start:
 		out.append(mouth)
-		out.append(support)
 		for i in range(points.size()):
 			var p: Vector3 = points[i]
 			if Vector3(p.x - node.pos.x, 0.0, p.z - node.pos.z).dot(flat) <= inset + 0.05:
@@ -1391,7 +1577,6 @@ func _square_one_end(points: PackedVector3Array, node_id: int, edge_id: int, at_
 			if Vector3(p2.x - node.pos.x, 0.0, p2.z - node.pos.z).dot(flat) <= inset + 0.05:
 				continue
 			out.append(p2)
-		out.append(support)
 		out.append(mouth)
 	return out if out.size() >= 2 else points
 
@@ -1604,22 +1789,61 @@ func _mesh_instance(mesh: ArrayMesh, color: Color, roughness: float, unshaded: b
 
 
 func _trim_polyline(points: PackedVector3Array, start_inset: float, end_inset: float) -> PackedVector3Array:
+	# Positive inset shortens toward the middle; negative inset extends past the tip
+	# along the end tangent so collinear joins can overlap and hide residual seams.
 	if points.size() < 2:
 		return points
 	var total := _polyline_length(points)
-	var keep_start := clampf(start_inset, 0.0, total * 0.45)
-	var keep_end := clampf(end_inset, 0.0, total * 0.45)
-	if keep_start + keep_end >= total - 0.4:
-		# Extremely short visual segment: keep a tiny middle so the edge still renders.
-		var mid := points[0].lerp(points[points.size() - 1], 0.5)
-		var dir := points[points.size() - 1] - points[0]
-		if dir.length() < 0.001:
-			dir = Vector3.RIGHT
-		dir = dir.normalized() * 0.35
-		return PackedVector3Array([mid - dir, mid + dir])
-	var trimmed := _cut_polyline_start(points, keep_start)
-	trimmed = _cut_polyline_end(trimmed, keep_end)
-	return trimmed
+	var out := points
+	if start_inset > 0.001:
+		var keep_start := clampf(start_inset, 0.0, total * 0.45)
+		out = _cut_polyline_start(out, keep_start)
+	elif start_inset < -0.001:
+		out = _extend_polyline_start(out, -start_inset)
+	if end_inset > 0.001:
+		var keep_end := clampf(end_inset, 0.0, _polyline_length(out) * 0.45)
+		out = _cut_polyline_end(out, keep_end)
+	elif end_inset < -0.001:
+		out = _extend_polyline_end(out, -end_inset)
+	if out.size() < 2:
+		return points
+	return out
+
+
+func _extend_polyline_start(points: PackedVector3Array, extra: float) -> PackedVector3Array:
+	if points.size() < 2 or extra <= 0.001:
+		return points
+	var d := points[0] - points[1]
+	var flat := Vector3(d.x, 0.0, d.z)
+	if flat.length() < 0.0001:
+		return points
+	flat = flat.normalized()
+	var out := PackedVector3Array()
+	var steps := maxi(1, int(ceil(extra / 1.0)))
+	for i in range(steps, 0, -1):
+		var p: Vector3 = points[0] + flat * (extra * float(i) / float(steps))
+		p.y = points[0].y
+		out.append(p)
+	for p2 in points:
+		out.append(p2)
+	return out
+
+
+func _extend_polyline_end(points: PackedVector3Array, extra: float) -> PackedVector3Array:
+	if points.size() < 2 or extra <= 0.001:
+		return points
+	var d := points[points.size() - 1] - points[points.size() - 2]
+	var flat := Vector3(d.x, 0.0, d.z)
+	if flat.length() < 0.0001:
+		return points
+	flat = flat.normalized()
+	var out := points.duplicate()
+	var steps := maxi(1, int(ceil(extra / 1.0)))
+	for i in range(1, steps + 1):
+		var p: Vector3 = points[points.size() - 1] + flat * (extra * float(i) / float(steps))
+		p.y = points[points.size() - 1].y
+		out.append(p)
+	return out
 
 
 func _cut_polyline_start(points: PackedVector3Array, inset: float) -> PackedVector3Array:
@@ -1719,6 +1943,31 @@ func _ribbon(points: PackedVector3Array, width: float, lift: float) -> ArrayMesh
 		st.add_vertex(a0)
 		st.add_vertex(b1)
 		st.add_vertex(a1)
+	st.generate_normals()
+	return st.commit()
+
+
+func _ribbon_simple(points: PackedVector3Array, width: float, lift: float) -> ArrayMesh:
+	# Constant-width strip using per-vertex tangent rights (no mitre). Needed for
+	# junction curb returns where arc segments are shorter than the strip half-width.
+	var st := SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	var half := width * 0.5
+	var rights := _rights(points)
+	for i in range(points.size() - 1):
+		var a: Vector3 = points[i]
+		var b: Vector3 = points[i + 1]
+		if a.distance_to(b) < 0.0001:
+			continue
+		var ra: Vector3 = rights[i] * half
+		var rb: Vector3 = rights[i + 1] * half
+		var lift_v := Vector3(0, lift, 0)
+		st.add_vertex(a - ra + lift_v)
+		st.add_vertex(b - rb + lift_v)
+		st.add_vertex(b + rb + lift_v)
+		st.add_vertex(a - ra + lift_v)
+		st.add_vertex(b + rb + lift_v)
+		st.add_vertex(a + ra + lift_v)
 	st.generate_normals()
 	return st.commit()
 

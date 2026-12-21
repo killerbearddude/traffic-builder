@@ -757,21 +757,42 @@ func _smooth_path_kinks() -> void:
 			continue
 		# Path continues as -t0 into t1; measure the bend.
 		var path_dot := (-t0).dot(t1)
-		# Soften through-kinks including the review curve connector (~45–50°). Skip
-		# real L corners (path_dot ~ 0) — those must keep their turn.
-		if path_dot < 0.55 or path_dot >= 0.9995:
+		# Soften through-kinks including the review curve connector. Skip real L
+		# corners (path_dot ~ 0) — those must keep their turn.
+		if path_dot < 0.55 or path_dot >= 0.99995:
 			continue
-		# Shared through-axis so both ends agree (blending each toward the other's
-		# old tangent preserved the kink angle).
-		var path_dir := (-t0 + t1)
-		if path_dir.length() < 0.001:
+		# Prefer the straighter approach as the through-axis so long straight roads
+		# are not bent into diagonals (that opened outer wedges elsewhere).
+		var s0 := _end_straightness(e0, int(node.id))
+		var s1 := _end_straightness(e1, int(node.id))
+		var path_dir: Vector3
+		var bend0 := true
+		var bend1 := true
+		if s0 > s1 + 0.08:
+			path_dir = -t0
+			bend0 = false
+		elif s1 > s0 + 0.08:
 			path_dir = t1
+			bend1 = false
 		else:
-			path_dir = path_dir.normalized()
-		var blend := 18.0 if path_dot < 0.85 else (14.0 if path_dot < 0.97 else 9.0)
+			path_dir = (-t0 + t1)
+			if path_dir.length() < 0.001:
+				path_dir = t1
+			else:
+				path_dir = path_dir.normalized()
+		# Long enough to kill residual kink spikes, short enough to keep the curve.
+		var blend := 28.0 if path_dot < 0.85 else (22.0 if path_dot < 0.97 else 16.0)
 		# Travel into the node along path_dir on e0; leave along path_dir on e1.
-		_blend_edge_end(e0, int(node.id), path_dir, blend)
-		_blend_edge_end(e1, int(node.id), -path_dir, blend)
+		if bend0:
+			_blend_edge_end(e0, int(node.id), path_dir, blend)
+			_pin_edge_end_tangent(e0, int(node.id), path_dir, 12.0)
+		else:
+			_pin_edge_end_tangent(e0, int(node.id), path_dir, 4.0)
+		if bend1:
+			_blend_edge_end(e1, int(node.id), -path_dir, blend)
+			_pin_edge_end_tangent(e1, int(node.id), -path_dir, 12.0)
+		else:
+			_pin_edge_end_tangent(e1, int(node.id), -path_dir, 4.0)
 
 
 func _tangent_out(edge: Dictionary, node_id: int) -> Vector3:
@@ -787,6 +808,78 @@ func _tangent_out(edge: Dictionary, node_id: int) -> Vector3:
 	if flat.length() < 0.0001:
 		return Vector3.ZERO
 	return flat.normalized()
+
+
+func _end_straightness(edge: Dictionary, node_id: int) -> float:
+	# 1 = last ~20m already collinear with the tip tangent; 0 = sharply bent tip.
+	var pts: PackedVector3Array = edge.points
+	if pts.size() < 3:
+		return 0.0
+	var tip := _tangent_out(edge, node_id)
+	if tip.length() < 0.001:
+		return 0.0
+	var at_start := int(edge.a) == node_id
+	var remaining := 20.0
+	var dots := 0.0
+	var count := 0
+	if at_start:
+		for i in range(pts.size() - 1):
+			var d: Vector3 = pts[i + 1] - pts[i]
+			var flat := Vector3(d.x, 0.0, d.z)
+			var seg := flat.length()
+			if seg < 0.0001:
+				continue
+			flat /= seg
+			dots += flat.dot(tip)
+			count += 1
+			remaining -= seg
+			if remaining <= 0.0:
+				break
+	else:
+		for i in range(pts.size() - 1, 0, -1):
+			var d2: Vector3 = pts[i - 1] - pts[i]
+			var flat2 := Vector3(d2.x, 0.0, d2.z)
+			var seg2 := flat2.length()
+			if seg2 < 0.0001:
+				continue
+			flat2 /= seg2
+			dots += flat2.dot(tip)
+			count += 1
+			remaining -= seg2
+			if remaining <= 0.0:
+				break
+	if count == 0:
+		return 0.0
+	return clampf(dots / float(count), 0.0, 1.0)
+
+
+func _pin_edge_end_tangent(edge: Dictionary, node_id: int, aim_out: Vector3, pin_len: float) -> void:
+	# Force the node-side tip onto the shared axis. `aim_out` matches `_blend_edge_end`:
+	# travel into the node along aim_out, so the edge lies on node - aim_out * d.
+	var pts: PackedVector3Array = edge.points
+	if pts.size() < 3:
+		return
+	var aim := Vector3(aim_out.x, 0.0, aim_out.z)
+	if aim.length() < 0.001:
+		return
+	aim = aim.normalized()
+	var at_start := int(edge.a) == node_id
+	var node_pos: Vector3 = _node(node_id).pos
+	var pin_n := maxi(2, int(ceil(pin_len / maxf(SAMPLE, 0.5))))
+	if at_start:
+		for i in range(mini(pin_n, pts.size())):
+			var d := float(i) * SAMPLE
+			var p := node_pos - aim * d
+			p.y = node_pos.y
+			pts[i] = p
+	else:
+		for i in range(mini(pin_n, pts.size())):
+			var idx := pts.size() - 1 - i
+			var d2 := float(i) * SAMPLE
+			var p2 := node_pos - aim * d2
+			p2.y = node_pos.y
+			pts[idx] = p2
+	edge.points = pts
 
 
 func _blend_edge_end(edge: Dictionary, node_id: int, aim_out: Vector3, blend_len: float) -> void:

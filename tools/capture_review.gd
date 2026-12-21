@@ -37,11 +37,13 @@ func _run() -> void:
 	var overview_path := "user://review_network.png"
 	var err := overview.save_png(overview_path)
 
-	# Close-up of the main ground crossing.
+	# Close-up of the main ground crossing (yaw 0 so diamond stays out of frame).
 	scene.cam_target = Vector3(-10, 0, 8)
 	scene.target_goal = scene.cam_target
 	scene.cam_dist = 38.0
 	scene.dist_goal = scene.cam_dist
+	scene.yaw = 0.0
+	scene.yaw_goal = scene.yaw
 	scene.pitch = -1.05
 	scene.pitch_goal = scene.pitch
 	scene._update_camera(1.0)
@@ -65,7 +67,24 @@ func _run() -> void:
 	var diamond_path := "user://review_diamond_closeup.png"
 	var err3 := diamond.save_png(diamond_path)
 
+	# Close-up of left curve→road join.
+	scene.cam_target = Vector3(-40, 0, 46)
+	scene.target_goal = scene.cam_target
+	scene.cam_dist = 22.0
+	scene.dist_goal = scene.cam_dist
+	scene.yaw = -0.35
+	scene.yaw_goal = scene.yaw
+	scene.pitch = -1.15
+	scene.pitch_goal = scene.pitch
+	scene._update_camera(1.0)
+	for i in range(6):
+		await process_frame
+	var left: Image = get_root().get_viewport().get_texture().get_image()
+	var left_path := "user://review_left_curve.png"
+	var err4 := left.save_png(left_path)
+
 	print("CAPTURE_OK ", ProjectSettings.globalize_path(overview_path), " ", err)
 	print("CAPTURE_CLOSE ", ProjectSettings.globalize_path(close_path), " ", err2)
 	print("CAPTURE_DIAMOND ", ProjectSettings.globalize_path(diamond_path), " ", err3)
-	quit(0 if err == OK and err2 == OK and err3 == OK else 1)
+	print("CAPTURE_LEFT ", ProjectSettings.globalize_path(left_path), " ", err4)
+	quit(0 if err == OK and err2 == OK and err3 == OK and err4 == OK else 1)
