@@ -116,7 +116,7 @@ func make_curve(start: Vector3, end: Vector3, bend: Vector3, start_dir: Vector3)
 		var ahead := start + dir * maxf(_flat_distance(start, end) * 0.35, 8.0)
 		control = control.lerp(ahead, 0.35)
 	var length := _flat_distance(start, end) + _flat_distance(start, bend) * 0.35
-	var steps := clampi(int(length / SAMPLE) + 2, 8, 48)
+	var steps := clampi(int(length / (SAMPLE * 0.65)) + 2, 12, 64)
 	var points := PackedVector3Array()
 	for i in range(steps + 1):
 		var t := float(i) / float(steps)
@@ -199,18 +199,18 @@ func place_diamond(center: Vector3, yaw: float) -> bool:
 	_add_sampled(ids.north_junc, ids.south_junc, "arterial")
 	_add_sampled(ids.south_junc, ids.art_south, "arterial")
 
-	# Node-to-node cubics: highway-side handle hugs the deck tangent; arterial side eases in.
+	# Long highway-side taper: stay nearly parallel to the deck for longer, then peel away.
 	_add_ramp(ids.west_ramp, ids.south_junc, center, yaw, [
-		Vector3(-14.5, DECK_Y, 1.1), Vector3(-4.5, 2.2, 14.5),
+		Vector3(-8.0, DECK_Y, 0.35), Vector3(-1.0, 1.6, 16.5),
 	])
 	_add_ramp(ids.south_junc, ids.east_ramp, center, yaw, [
-		Vector3(4.5, 2.2, 14.5), Vector3(14.5, DECK_Y, 1.1),
+		Vector3(1.0, 1.6, 16.5), Vector3(8.0, DECK_Y, 0.35),
 	])
 	_add_ramp(ids.east_ramp, ids.north_junc, center, yaw, [
-		Vector3(14.5, DECK_Y, -1.1), Vector3(4.5, 2.2, -14.5),
+		Vector3(8.0, DECK_Y, -0.35), Vector3(1.0, 1.6, -16.5),
 	])
 	_add_ramp(ids.north_junc, ids.west_ramp, center, yaw, [
-		Vector3(-4.5, 2.2, -14.5), Vector3(-14.5, DECK_Y, -1.1),
+		Vector3(-1.0, 1.6, -16.5), Vector3(-8.0, DECK_Y, -0.35),
 	])
 
 	has_interchange = true
@@ -667,7 +667,7 @@ func _add_ramp(a_id: int, b_id: int, center: Vector3, yaw: float, handles: Array
 	var h1: Vector3 = _xform(handles[0], center, yaw)
 	var h2: Vector3 = _xform(handles[1], center, yaw)
 	var points := PackedVector3Array()
-	var steps := 28
+	var steps := 48
 	for i in range(steps + 1):
 		var t := float(i) / float(steps)
 		points.append(_bezier_cubic(start, h1, h2, finish, t))
@@ -723,6 +723,7 @@ func _remove_node(node_id: int) -> void:
 
 
 func _rebuild_lanes() -> void:
+	_smooth_path_kinks()
 	lanes.clear()
 	for edge_variant in edges:
 		var edge: Dictionary = edge_variant
@@ -734,6 +735,135 @@ func _rebuild_lanes() -> void:
 	for lane_variant in lanes:
 		var lane: Dictionary = lane_variant
 		lane.next = _outgoing(lane)
+
+
+func _smooth_path_kinks() -> void:
+	# Soften deg-2 centerline kinks (curve end tangent ≠ next road) so ribbons look continuous.
+	for node_variant in nodes:
+		var node: Dictionary = node_variant
+		var edge_ids: Array = node.edges
+		if edge_ids.size() != 2:
+			continue
+		var e0: Dictionary = _edge(int(edge_ids[0]))
+		var e1: Dictionary = _edge(int(edge_ids[1]))
+		if e0.is_empty() or e1.is_empty():
+			continue
+		if bool(e0.interchange) or bool(e1.interchange):
+			continue
+		var t0 := _tangent_out(e0, int(node.id))
+		var t1 := _tangent_out(e1, int(node.id))
+		if t0.length() < 0.001 or t1.length() < 0.001:
+			continue
+		# Path continues as -t0 into t1 (or vice versa); measure the bend.
+		var path_dot := (-t0).dot(t1)
+		if path_dot >= 0.92:
+			continue  # already smooth enough
+		_blend_edge_end(e0, int(node.id), t1, 7.0)
+		_blend_edge_end(e1, int(node.id), t0, 7.0)
+
+
+func _tangent_out(edge: Dictionary, node_id: int) -> Vector3:
+	var pts: PackedVector3Array = edge.points
+	if pts.size() < 2:
+		return Vector3.ZERO
+	var outward: Vector3
+	if int(edge.a) == node_id:
+		outward = pts[mini(1, pts.size() - 1)] - pts[0]
+	else:
+		outward = pts[maxi(pts.size() - 2, 0)] - pts[pts.size() - 1]
+	var flat := Vector3(outward.x, 0.0, outward.z)
+	if flat.length() < 0.0001:
+		return Vector3.ZERO
+	return flat.normalized()
+
+
+func _blend_edge_end(edge: Dictionary, node_id: int, aim_out: Vector3, blend_len: float) -> void:
+	# Rebuild the last blend_len meters into a cubic that leaves toward aim_out's opposite
+	# (i.e. the path arrives aligned with the other road).
+	var pts: PackedVector3Array = edge.points
+	if pts.size() < 3:
+		return
+	var at_start := int(edge.a) == node_id
+	var node_pos: Vector3 = _node(node_id).pos
+	var aim := Vector3(aim_out.x, 0.0, aim_out.z).normalized()
+	# Direction of travel along this edge toward the node.
+	var into: Vector3 = -_tangent_out(edge, node_id)
+	if into.length() < 0.001:
+		return
+	var cut := _cut_polyline_before_end(pts, blend_len, at_start)
+	if cut.size() < 2:
+		return
+	var far: Vector3 = cut[0] if at_start else cut[cut.size() - 1]
+	# Handles: stay with current approach, then swing to match the continuing road.
+	var h1: Vector3 = far.lerp(node_pos, 0.45)
+	var h2: Vector3 = node_pos - aim * (blend_len * 0.35)
+	h1.y = node_pos.y
+	h2.y = node_pos.y
+	var blend := PackedVector3Array()
+	var steps := 10
+	for i in range(steps + 1):
+		var t := float(i) / float(steps)
+		blend.append(_bezier_cubic(far, h1, h2, node_pos, t))
+	var rebuilt := PackedVector3Array()
+	if at_start:
+		for i in range(blend.size() - 1, -1, -1):
+			rebuilt.append(blend[i])
+		for i in range(1, cut.size()):
+			rebuilt.append(cut[i])
+	else:
+		for i in range(cut.size() - 1):
+			rebuilt.append(cut[i])
+		for i in range(blend.size()):
+			rebuilt.append(blend[i])
+	if rebuilt.size() >= 2:
+		edge.points = _resample(rebuilt, SAMPLE)
+
+
+func _cut_polyline_before_end(points: PackedVector3Array, keep_end: float, from_start: bool) -> PackedVector3Array:
+	# Return the polyline with `keep_end` meters removed from the node side.
+	if from_start:
+		return _cut_polyline_start_net(points, keep_end)
+	return _cut_polyline_end_net(points, keep_end)
+
+
+func _cut_polyline_start_net(points: PackedVector3Array, inset: float) -> PackedVector3Array:
+	var remaining := inset
+	var out := PackedVector3Array()
+	for i in range(points.size() - 1):
+		var a: Vector3 = points[i]
+		var b: Vector3 = points[i + 1]
+		var seg := a.distance_to(b)
+		if seg < 0.0001:
+			continue
+		if remaining > seg:
+			remaining -= seg
+			continue
+		var t := remaining / seg
+		out.append(a.lerp(b, t))
+		for j in range(i + 1, points.size()):
+			out.append(points[j])
+		return out
+	return points
+
+
+func _cut_polyline_end_net(points: PackedVector3Array, inset: float) -> PackedVector3Array:
+	var remaining := inset
+	var out := PackedVector3Array()
+	for i in range(points.size() - 1, 0, -1):
+		var a: Vector3 = points[i]
+		var b: Vector3 = points[i - 1]
+		var seg := a.distance_to(b)
+		if seg < 0.0001:
+			continue
+		if remaining > seg:
+			remaining -= seg
+			continue
+		var t := remaining / seg
+		for j in range(0, i):
+			out.append(points[j])
+		out.append(a.lerp(b, t))
+		return out
+	return points
 
 
 func _append_lane(edge: Dictionary, forward: bool, offset: float) -> void:
