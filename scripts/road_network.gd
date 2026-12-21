@@ -116,7 +116,7 @@ func make_curve(start: Vector3, end: Vector3, bend: Vector3, start_dir: Vector3)
 		var ahead := start + dir * maxf(_flat_distance(start, end) * 0.35, 8.0)
 		control = control.lerp(ahead, 0.35)
 	var length := _flat_distance(start, end) + _flat_distance(start, bend) * 0.35
-	var steps := clampi(int(length / (SAMPLE * 0.65)) + 2, 12, 64)
+	var steps := clampi(int(length / (SAMPLE * 0.45)) + 2, 16, 80)
 	var points := PackedVector3Array()
 	for i in range(steps + 1):
 		var t := float(i) / float(steps)
@@ -759,40 +759,79 @@ func _smooth_path_kinks() -> void:
 		var path_dot := (-t0).dot(t1)
 		# Soften through-kinks including the review curve connector. Skip real L
 		# corners (path_dot ~ 0) — those must keep their turn.
-		if path_dot < 0.55 or path_dot >= 0.99995:
-			continue
-		# Prefer the straighter approach as the through-axis so long straight roads
-		# are not bent into diagonals (that opened outer wedges elsewhere).
 		var s0 := _end_straightness(e0, int(node.id))
 		var s1 := _end_straightness(e1, int(node.id))
+		if path_dot < 0.55:
+			continue
+		# Still re-blend when the tip is aligned but a body kink remains just behind.
+		if path_dot >= 0.99995 and s0 > 0.995 and s1 > 0.995:
+			continue
+		# Prefer the straighter / more axis-aligned approach as the through-axis.
+		# Never bend a near-axis arm onto a diagonal — that folded polylines and
+		# painted cream X curb strokes across the pavement.
+		var axis0 := 1.0 - minf(absf(t0.x), absf(t0.z))
+		var axis1 := 1.0 - minf(absf(t1.x), absf(t1.z))
+		var score0 := s0 + 0.35 * axis0
+		var score1 := s1 + 0.35 * axis1
 		var path_dir: Vector3
 		var bend0 := true
 		var bend1 := true
-		if s0 > s1 + 0.08:
+		if score0 >= score1:
 			path_dir = -t0
 			bend0 = false
-		elif s1 > s0 + 0.08:
+		else:
 			path_dir = t1
 			bend1 = false
-		else:
-			path_dir = (-t0 + t1)
-			if path_dir.length() < 0.001:
-				path_dir = t1
-			else:
-				path_dir = path_dir.normalized()
-		# Long enough to kill residual kink spikes, short enough to keep the curve.
-		var blend := 28.0 if path_dot < 0.85 else (22.0 if path_dot < 0.97 else 16.0)
-		# Travel into the node along path_dir on e0; leave along path_dir on e1.
+		# Only bend an arm when aim stays nearly aligned with travel into the node.
+		if bend0 and path_dir.dot(-t0) < 0.82:
+			bend0 = false
+		if bend1 and (-path_dir).dot(-t1) < 0.82:
+			bend1 = false
+		# Longer blend on near-collinear joins so the bent arm does not re-kink
+		# where the cubic meets the untouched body.
+		var blend := 30.0 if path_dot < 0.85 else (26.0 if path_dot < 0.97 else 24.0)
 		if bend0:
 			_blend_edge_end(e0, int(node.id), path_dir, blend)
-			_pin_edge_end_tangent(e0, int(node.id), path_dir, 12.0)
+			_pin_edge_end_tangent(e0, int(node.id), path_dir, 10.0)
 		else:
-			_pin_edge_end_tangent(e0, int(node.id), path_dir, 4.0)
+			_pin_edge_end_tangent(e0, int(node.id), -t0, 2.0)
 		if bend1:
 			_blend_edge_end(e1, int(node.id), -path_dir, blend)
-			_pin_edge_end_tangent(e1, int(node.id), -path_dir, 12.0)
+			_pin_edge_end_tangent(e1, int(node.id), -path_dir, 10.0)
 		else:
-			_pin_edge_end_tangent(e1, int(node.id), -path_dir, 4.0)
+			_pin_edge_end_tangent(e1, int(node.id), -t1, 2.0)
+	_smooth_polyline_body_kinks()
+
+
+func _smooth_polyline_body_kinks() -> void:
+	# Soften leftover sharp corners in surface polylines (cubic splice kinks).
+	for edge_variant in edges:
+		var edge: Dictionary = edge_variant
+		if bool(edge.interchange) or bool(edge.oneway) or str(edge.kind) == "ramp":
+			continue
+		var pts: PackedVector3Array = edge.points
+		if pts.size() < 5:
+			continue
+		var changed: bool = false
+		for _pass in range(2):
+			for i in range(2, pts.size() - 2):
+				var prev: Vector3 = pts[i] - pts[i - 1]
+				var next: Vector3 = pts[i + 1] - pts[i]
+				var a := Vector3(prev.x, 0.0, prev.z)
+				var b := Vector3(next.x, 0.0, next.z)
+				if a.length() < 0.001 or b.length() < 0.001:
+					continue
+				a = a.normalized()
+				b = b.normalized()
+				if a.dot(b) >= 0.97:
+					continue
+				# Pull the corner toward the chord; keep height.
+				var smoothed: Vector3 = (pts[i - 1] + pts[i + 1]) * 0.5
+				smoothed.y = pts[i].y
+				pts[i] = pts[i].lerp(smoothed, 0.65)
+				changed = true
+		if changed:
+			edge.points = _resample(pts, SAMPLE)
 
 
 func _tangent_out(edge: Dictionary, node_id: int) -> Vector3:
@@ -892,6 +931,10 @@ func _blend_edge_end(edge: Dictionary, node_id: int, aim_out: Vector3, blend_len
 	var aim := Vector3(aim_out.x, 0.0, aim_out.z).normalized()
 	if aim.length() < 0.001:
 		return
+	# Aim must nearly agree with travel into the node; otherwise the cubic folds.
+	var into := -_tangent_out(edge, node_id)
+	if into.length() > 0.001 and aim.dot(into) < 0.82:
+		return
 	var cut := _cut_polyline_before_end(pts, blend_len, at_start)
 	if cut.size() < 2:
 		return
@@ -905,6 +948,14 @@ func _blend_edge_end(edge: Dictionary, node_id: int, aim_out: Vector3, blend_len
 	for i in range(steps + 1):
 		var t := float(i) / float(steps)
 		blend.append(_bezier_cubic(far, h1, h2, node_pos, t))
+	# Reject blends that reverse along the approach (bow-tie → cream X curbs).
+	for i in range(blend.size() - 1):
+		var step: Vector3 = blend[i + 1] - blend[i]
+		var flat := Vector3(step.x, 0.0, step.z)
+		if flat.length() < 0.0001:
+			continue
+		if flat.normalized().dot(aim) < -0.15:
+			return
 	var rebuilt := PackedVector3Array()
 	if at_start:
 		for i in range(blend.size() - 1, -1, -1):
