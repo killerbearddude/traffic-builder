@@ -199,17 +199,19 @@ func place_diamond(center: Vector3, yaw: float) -> bool:
 	_add_sampled(ids.north_junc, ids.south_junc, "arterial")
 	_add_sampled(ids.south_junc, ids.art_south, "arterial")
 
+	# Bezier handles only — endpoints are the ramp nodes.
+	# First handle stays near the highway tangent for a long merge/diverge taper.
 	_add_ramp(ids.west_ramp, ids.south_junc, center, yaw, [
-		Vector3(-22, DECK_Y, 3.4), Vector3(-16, DECK_Y, 7.5), Vector3(-8, 2.6, 14), Vector3(-2.2, GROUND_Y, 20),
+		Vector3(-16.0, DECK_Y, 1.6), Vector3(-6.5, 2.8, 13.5),
 	])
 	_add_ramp(ids.south_junc, ids.east_ramp, center, yaw, [
-		Vector3(2.2, GROUND_Y, 20), Vector3(8, 2.6, 14), Vector3(16, DECK_Y, 7.5), Vector3(22, DECK_Y, 3.4),
+		Vector3(6.5, 2.8, 13.5), Vector3(16.0, DECK_Y, 1.6),
 	])
 	_add_ramp(ids.east_ramp, ids.north_junc, center, yaw, [
-		Vector3(22, DECK_Y, -3.4), Vector3(16, DECK_Y, -7.5), Vector3(8, 2.6, -14), Vector3(2.2, GROUND_Y, -20),
+		Vector3(16.0, DECK_Y, -1.6), Vector3(6.5, 2.8, -13.5),
 	])
 	_add_ramp(ids.north_junc, ids.west_ramp, center, yaw, [
-		Vector3(-2.2, GROUND_Y, -20), Vector3(-8, 2.6, -14), Vector3(-16, DECK_Y, -7.5), Vector3(-22, DECK_Y, -3.4),
+		Vector3(-6.5, 2.8, -13.5), Vector3(-16.0, DECK_Y, -1.6),
 	])
 
 	has_interchange = true
@@ -659,16 +661,17 @@ func _add_sampled(a_id: int, b_id: int, kind: String) -> void:
 	_add_edge(a_id, b_id, _resample(_straight(a, b), SAMPLE), kind, false, true)
 
 
-func _add_ramp(a_id: int, b_id: int, center: Vector3, yaw: float, controls: Array) -> void:
-	var points := PackedVector3Array()
+func _add_ramp(a_id: int, b_id: int, center: Vector3, yaw: float, handles: Array) -> void:
+	# Cubic from node to node with two local-space handles for a smooth tapering curve.
 	var start: Vector3 = _node(a_id).pos
 	var finish: Vector3 = _node(b_id).pos
-	points.append(start)
-	var steps := 18
-	for i in range(1, steps):
+	var h1: Vector3 = _xform(handles[0], center, yaw)
+	var h2: Vector3 = _xform(handles[1], center, yaw)
+	var points := PackedVector3Array()
+	var steps := 28
+	for i in range(steps + 1):
 		var t := float(i) / float(steps)
-		points.append(_xform(_bezier_cubic(controls[0], controls[1], controls[2], controls[3], t), center, yaw))
-	points.append(finish)
+		points.append(_bezier_cubic(start, h1, h2, finish, t))
 	_add_edge(a_id, b_id, points, "ramp", true, true)
 
 
