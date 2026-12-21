@@ -199,18 +199,19 @@ func place_diamond(center: Vector3, yaw: float) -> bool:
 	_add_sampled(ids.north_junc, ids.south_junc, "arterial")
 	_add_sampled(ids.south_junc, ids.art_south, "arterial")
 
-	# Long highway-side taper: stay nearly parallel to the deck for longer, then peel away.
+	# Long highway taper (stay parallel to the deck), then arrive nearly perpendicular
+	# to the arterial so ~90° curb returns can form.
 	_add_ramp(ids.west_ramp, ids.south_junc, center, yaw, [
-		Vector3(-8.0, DECK_Y, 0.35), Vector3(-1.0, 1.6, 16.5),
+		Vector3(-16.0, DECK_Y, 0.45), Vector3(-11.5, 0.25, 18.8),
 	])
 	_add_ramp(ids.south_junc, ids.east_ramp, center, yaw, [
-		Vector3(1.0, 1.6, 16.5), Vector3(8.0, DECK_Y, 0.35),
+		Vector3(11.5, 0.25, 18.8), Vector3(16.0, DECK_Y, 0.45),
 	])
 	_add_ramp(ids.east_ramp, ids.north_junc, center, yaw, [
-		Vector3(8.0, DECK_Y, -0.35), Vector3(1.0, 1.6, -16.5),
+		Vector3(16.0, DECK_Y, -0.45), Vector3(11.5, 0.25, -18.8),
 	])
 	_add_ramp(ids.north_junc, ids.west_ramp, center, yaw, [
-		Vector3(-1.0, 1.6, -16.5), Vector3(-8.0, DECK_Y, -0.35),
+		Vector3(-11.5, 0.25, -18.8), Vector3(-16.0, DECK_Y, -0.45),
 	])
 
 	has_interchange = true
@@ -754,12 +755,23 @@ func _smooth_path_kinks() -> void:
 		var t1 := _tangent_out(e1, int(node.id))
 		if t0.length() < 0.001 or t1.length() < 0.001:
 			continue
-		# Path continues as -t0 into t1 (or vice versa); measure the bend.
+		# Path continues as -t0 into t1; measure the bend.
 		var path_dot := (-t0).dot(t1)
-		if path_dot >= 0.92:
-			continue  # already smooth enough
-		_blend_edge_end(e0, int(node.id), t1, 7.0)
-		_blend_edge_end(e1, int(node.id), t0, 7.0)
+		# Soften gentle through-kinks (curve→road). Skip real corners (L ≈ 90°, path_dot~0)
+		# — forcing those onto a shared axis creates zigzags / X trash.
+		if path_dot < 0.75 or path_dot >= 0.9995:
+			continue
+		# Shared through-axis so both ends agree (blending each toward the other's
+		# old tangent preserved the kink angle).
+		var path_dir := (-t0 + t1)
+		if path_dir.length() < 0.001:
+			path_dir = t1
+		else:
+			path_dir = path_dir.normalized()
+		var blend := 16.0 if path_dot < 0.9 else (12.0 if path_dot < 0.97 else 9.0)
+		# Travel into the node along path_dir on e0; leave along path_dir on e1.
+		_blend_edge_end(e0, int(node.id), path_dir, blend)
+		_blend_edge_end(e1, int(node.id), -path_dir, blend)
 
 
 func _tangent_out(edge: Dictionary, node_id: int) -> Vector3:
@@ -778,23 +790,19 @@ func _tangent_out(edge: Dictionary, node_id: int) -> Vector3:
 
 
 func _blend_edge_end(edge: Dictionary, node_id: int, aim_out: Vector3, blend_len: float) -> void:
-	# Rebuild the last blend_len meters into a cubic that leaves toward aim_out's opposite
-	# (i.e. the path arrives aligned with the other road).
+	# Rebuild the last blend_len meters into a cubic that leaves toward aim_out.
 	var pts: PackedVector3Array = edge.points
 	if pts.size() < 3:
 		return
 	var at_start := int(edge.a) == node_id
 	var node_pos: Vector3 = _node(node_id).pos
 	var aim := Vector3(aim_out.x, 0.0, aim_out.z).normalized()
-	# Direction of travel along this edge toward the node.
-	var into: Vector3 = -_tangent_out(edge, node_id)
-	if into.length() < 0.001:
+	if aim.length() < 0.001:
 		return
 	var cut := _cut_polyline_before_end(pts, blend_len, at_start)
 	if cut.size() < 2:
 		return
 	var far: Vector3 = cut[0] if at_start else cut[cut.size() - 1]
-	# Handles: stay with current approach, then swing to match the continuing road.
 	var h1: Vector3 = far.lerp(node_pos, 0.45)
 	var h2: Vector3 = node_pos - aim * (blend_len * 0.35)
 	h1.y = node_pos.y
