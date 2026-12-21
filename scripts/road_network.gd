@@ -199,19 +199,20 @@ func place_diamond(center: Vector3, yaw: float) -> bool:
 	_add_sampled(ids.north_junc, ids.south_junc, "arterial")
 	_add_sampled(ids.south_junc, ids.art_south, "arterial")
 
-	# Long highway taper (stay parallel to the deck), then arrive nearly perpendicular
-	# to the arterial so ~90° curb returns can form.
+	# Longer parallel stay along the deck for a CS-style merge taper, then arrive
+	# nearly perpendicular to the arterial so ~90° curb returns can form.
+	# Keep ramp attach nodes at ±22 so grass gaps between ramps stay open.
 	_add_ramp(ids.west_ramp, ids.south_junc, center, yaw, [
-		Vector3(-16.0, DECK_Y, 0.45), Vector3(-11.5, 0.25, 18.8),
+		Vector3(-14.5, DECK_Y, 0.35), Vector3(-10.0, 0.25, 18.6),
 	])
 	_add_ramp(ids.south_junc, ids.east_ramp, center, yaw, [
-		Vector3(11.5, 0.25, 18.8), Vector3(16.0, DECK_Y, 0.45),
+		Vector3(10.0, 0.25, 18.6), Vector3(14.5, DECK_Y, 0.35),
 	])
 	_add_ramp(ids.east_ramp, ids.north_junc, center, yaw, [
-		Vector3(16.0, DECK_Y, -0.45), Vector3(11.5, 0.25, -18.8),
+		Vector3(14.5, DECK_Y, -0.35), Vector3(10.0, 0.25, -18.6),
 	])
 	_add_ramp(ids.north_junc, ids.west_ramp, center, yaw, [
-		Vector3(-11.5, 0.25, -18.8), Vector3(-16.0, DECK_Y, -0.45),
+		Vector3(-10.0, 0.25, -18.6), Vector3(-14.5, DECK_Y, -0.35),
 	])
 
 	has_interchange = true
