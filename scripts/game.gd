@@ -545,9 +545,9 @@ func _refresh_roads(force: bool = false) -> void:
 			# (constant-width deck edge was the hard corner + pale strip).
 			var deck_len := _polyline_length(points)
 			if _node_has_acute_corner(_node_of(int(edge.a))):
-				deck_start = minf(20.0, deck_len * 0.42)
+				deck_start = minf(28.0, deck_len * 0.48)
 			if _node_has_acute_corner(_node_of(int(edge.b))):
-				deck_end = minf(20.0, deck_len * 0.42)
+				deck_end = minf(28.0, deck_len * 0.48)
 			var deck_pts := _trim_polyline(points, deck_start, deck_end)
 			# If trim collapses a short segment, keep a tiny mid-stub — never the
 			# full constant-width deck that reads as a hard merge step.
@@ -589,10 +589,13 @@ func _road_mesh(edge: Dictionary, selected: bool = false) -> Node3D:
 	var shoulder_w := 6.0 if oneway else 9.4
 	var asphalt := Color(0.30, 0.42, 0.52) if selected else Color(0.13, 0.135, 0.14)
 	# Narrow left/right edge curbs via offset strips (never wrap across the pavement).
-	# Skip curb on one-way ramps — tips at acute gores become cream stubs on pavement.
-	# Highway keeps curb (inset at acute mouths) so shoulders remain; pale strip was
-	# the lighter deck albedo, not the curb.
+	# Skip curb on ramps — tips at acute gores become cream stubs / floating arcs.
+	# Highway at acute merges: skip curb entirely — inset curb was the pale deck strip.
 	var skip_curb := bool(edge.oneway) or str(edge.kind) == "ramp"
+	if str(edge.kind) == "highway" and (
+		_node_has_acute_corner(_node_of(int(edge.a))) or _node_has_acute_corner(_node_of(int(edge.b)))
+	):
+		skip_curb = true
 	var curb_color := Color(0.40, 0.38, 0.34)
 	var curb_w := (shoulder_w - asphalt_w) * 0.5
 	var curb_off := (asphalt_w + curb_w) * 0.5
@@ -602,28 +605,21 @@ func _road_mesh(edge: Dictionary, selected: bool = false) -> Node3D:
 		var curb_path: PackedVector3Array = through_pts if through_pts.size() >= 2 else curb_pts
 		if curb_path.size() >= 2:
 			var skip_polys: Array = _acute_gore_skip_polys(edge)
-			# Shoulder strips from the centerline. Ortho corners use a separate
-			# grass-quadrant arc (splicing arcs into the curb line painted a cream X).
-			var taper_start := _node_wants_ortho_fillets(_node_of(int(edge.a)))
-			var taper_end := _node_wants_ortho_fillets(_node_of(int(edge.b)))
-			if through_pts.size() >= 2:
-				var ends: Dictionary = _through_strip_endpoints(edge)
-				taper_start = _node_wants_ortho_fillets(_node_of(int(ends.start_node)))
-				taper_end = _node_wants_ortho_fillets(_node_of(int(ends.end_node)))
 			for side_sign in [1.0, -1.0]:
 				var curb_mi := _mesh_instance(
 					_shoulder_strip(
 						curb_path, curb_off * side_sign, curb_w, 0.03, skip_polys,
-						taper_start, taper_end, 2.2
+						false, false, 0.0
 					),
 					curb_color, 0.92
 				)
 				if curb_mi.material_override != null:
 					curb_mi.material_override.cull_mode = BaseMaterial3D.CULL_DISABLED
 				root.add_child(curb_mi)
-		_add_road_corner_returns(root, edge, curb_off, curb_w, curb_color)
-		# Outer acute returns on ordinary surface only.
-		if str(edge.kind) == "surface" and not bool(edge.get("interchange", false)):
+		# Ortho corner curbs are junction-owned (`_junction` curb ring).
+		# Outer acute returns on surface + arterial (diamond ramp mouths).
+		var kind := str(edge.kind)
+		if kind == "surface" or kind == "arterial":
 			_add_outer_acute_returns(root, edge, curb_off, curb_w, curb_color)
 	# Collinear through-joins: constant-width strip avoids mitre wedges at residual kinks.
 	# Ramps: taper asphalt width into acute merges so the join reads as a merge lane.
@@ -763,12 +759,15 @@ func _through_raw_centerline(edge: Dictionary) -> PackedVector3Array:
 		for i in range(1, suf.size()):
 			out.append(suf[i])
 	# Long cubic across the join, then heavy smooth so BOTH shoulders stay continuous.
+	# Wider window + extra laplacian kills the residual lower-curb step on the
+	# White-Queen curve→connector join that survived a 40m cubic alone.
 	if own_a:
-		out = _respline_through_window(out, a_node.pos, 40.0)
+		out = _respline_through_window(out, a_node.pos, 56.0)
 	if own_b:
-		out = _respline_through_window(out, b_node.pos, 40.0)
-	out = _laplacian_polyline(out, 14)
-	out = _chaikin_polyline(out, 6)
+		out = _respline_through_window(out, b_node.pos, 56.0)
+	out = _laplacian_polyline(out, 22)
+	out = _chaikin_polyline(out, 5)
+	out = _laplacian_polyline(out, 8)
 	return out
 
 
@@ -991,13 +990,15 @@ func _through_curb_inset(edge: Dictionary, at_start: bool) -> float:
 		if _owns_through_curb(node, int(edge.id)):
 			return -1.0
 		return 8.0  # non-owner fully yields the through strip
-	# Ortho: arm curb and arc tip share the same inset; arm width tapers to 0
-	# so the meeting is a continuous curb, not a blunt tab.
+	# Ortho: arm curb overlaps the junction arc tip slightly so end faces hide.
 	if _node_wants_ortho_fillets(node):
 		var ah := _asphalt_half_for_node(node)
-		var return_r := 3.2
-		var asphalt_r := clampf(return_r - 1.05, 1.6, 2.6)
-		return maxf(ah - asphalt_r, 0.4) + 0.15
+		var sh := _shoulder_half_for_node(node)
+		var return_r := 3.0
+		var curb_span := sh - ah
+		var asphalt_r := clampf(return_r - curb_span, 1.6, 2.5)
+		var shoulder_r := asphalt_r + curb_span
+		return maxf(sh - shoulder_r - 0.55, 0.15)
 	if _node_has_acute_corner(node):
 		# Pull ALL curbs back at merges — tips were pale blobs on arterial/highway.
 		return _crossing_half_width(node, int(edge.id)) + 3.6
@@ -1124,16 +1125,38 @@ func _ortho_arc_points(data: Dictionary) -> PackedVector3Array:
 func _add_road_corner_returns(
 	root: Node3D, edge: Dictionary, curb_off: float, curb_w: float, curb_color: Color
 ) -> void:
-	# Legacy separate annulus — ortho corners now splice into `_curb_line_with_ortho_arcs`.
+	# Filled quarter-annulus in the grass corner (not a ribbon with blunt end caps —
+	# those were the White-Queen crossing tabs).
 	for at_start in [true, false]:
 		var data: Variant = _ortho_corner_annulus_data(edge, curb_off, curb_w, at_start)
 		if data == null:
 			continue
-		var rim := _mesh_instance(_radial_annulus_mesh(data), curb_color, 0.92)
+		var rim := _mesh_instance(_filled_annulus_mesh(data), curb_color, 0.92)
 		rim.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		if rim.material_override != null:
 			rim.material_override.cull_mode = BaseMaterial3D.CULL_DISABLED
 		root.add_child(rim)
+
+
+func _filled_annulus_mesh(data: Dictionary) -> ArrayMesh:
+	# Solid quarter-ring between r_in and r_out — no rectangular tip faces.
+	var fc: Vector2 = data.fc
+	var a0: float = float(data.a0)
+	var delta: float = float(data.delta)
+	var r_in: float = float(data.r_in)
+	var r_out: float = float(data.r_out)
+	var y: float = float(data.y)
+	var steps := 20
+	var poly := PackedVector2Array()
+	for s_i in range(steps + 1):
+		var u := float(s_i) / float(steps)
+		var ang := a0 + delta * u
+		poly.append(fc + Vector2(cos(ang), sin(ang)) * r_out)
+	for s_i in range(steps + 1):
+		var u2 := float(s_i) / float(steps)
+		var ang2 := a0 + delta * (1.0 - u2)
+		poly.append(fc + Vector2(cos(ang2), sin(ang2)) * r_in)
+	return _filled_polygon_2d(poly, y + 0.03)
 
 
 func _add_outer_acute_returns(
@@ -1144,7 +1167,7 @@ func _add_outer_acute_returns(
 		var data: Variant = _outer_acute_annulus_data(edge, curb_off, curb_w, at_start)
 		if data == null:
 			continue
-		var rim := _mesh_instance(_radial_annulus_mesh(data), curb_color, 0.92)
+		var rim := _mesh_instance(_filled_annulus_mesh(data), curb_color, 0.92)
 		rim.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		if rim.material_override != null:
 			rim.material_override.cull_mode = BaseMaterial3D.CULL_DISABLED
@@ -1190,9 +1213,10 @@ func _outer_acute_annulus_data(
 	if cross < 0.0:
 		return null
 	var ah := float(ap.asphalt_half)
-	var return_r := 3.0
-	var asphalt_r := clampf(return_r - 0.9, 1.2, 2.4)
-	var inset := maxf(ah - asphalt_r, 0.8)
+	# Larger outer fillet on arterial/ramp mouths so joins read rounded, not pinched.
+	var return_r := 4.2
+	var asphalt_r := clampf(return_r - 1.1, 1.4, 3.0)
+	var inset := maxf(ah - asphalt_r, 0.6)
 	var c := Vector2(node.pos.x, node.pos.z)
 	var dir := Vector2(ap.dir.x, ap.dir.z).normalized()
 	var right := Vector2(ap.right.x, ap.right.z).normalized()
@@ -1232,7 +1256,7 @@ func _outer_acute_annulus_data(
 	if (tip_a - c).length() < ah * 1.2 or (tip_b - c).length() < ah * 1.2:
 		return null
 	# Reject skinny wedges — those read as cream tabs / blobs at ramp ends.
-	if absf(delta) < 0.45:
+	if absf(delta) < 0.35:
 		return null
 	return {
 		"fc": fc,
@@ -1315,9 +1339,9 @@ func _ortho_corner_annulus_data(
 
 
 func _radial_annulus_mesh(data: Dictionary) -> ArrayMesh:
-	# Arc-centerline curb ribbon (no radial end spokes, no tip extensions).
-	# End faces follow the arc tangent ≈ arm direction so they meet arm curbs
-	# without tabs; arm curbs taper to zero over the last 2.2m at the tip.
+	# Arc-centerline curb ribbon. Extend past both tips along the arc so ends
+	# feather under the arm-curb taper; blunt full-width end caps were the
+	# White-Queen crossing "tabs".
 	var fc: Vector2 = data.fc
 	var a0: float = float(data.a0)
 	var delta: float = float(data.delta)
@@ -1326,14 +1350,21 @@ func _radial_annulus_mesh(data: Dictionary) -> ArrayMesh:
 	var y: float = float(data.y)
 	var mid_r := (r_in + r_out) * 0.5
 	var curb_w := maxf(r_out - r_in, 0.35)
-	var steps := 24
+	# ~1.4m past each tip along the arc (radians ≈ s / r).
+	var extend := clampf(1.4 / maxf(mid_r, 0.5), 0.08, 0.35)
+	var sign := 1.0 if delta >= 0.0 else -1.0
+	var a_lo := a0 - extend * sign
+	var a_hi := a0 + delta + extend * sign
+	var span := a_hi - a_lo
+	var steps := 28
 	var arc := PackedVector3Array()
 	for s_i in range(steps + 1):
 		var u := float(s_i) / float(steps)
-		var ang := a0 + delta * u
+		var ang := a_lo + span * u
 		var p := fc + Vector2(cos(ang), sin(ang)) * mid_r
 		arc.append(Vector3(p.x, y, p.y))
-	return _edge_line_tapered(arc, 0.0, curb_w, 0.03, [], false, false, 0.0)
+	var taper_len := maxf(curb_w * 2.4, 1.7)
+	return _edge_line_tapered(arc, 0.0, curb_w, 0.03, [], true, true, taper_len)
 
 
 func _node_degree(node_id: int) -> int:
@@ -1374,13 +1405,16 @@ func _join_inset_for_node(node_id: int, edge_id: int, for_curb: bool) -> float:
 		if for_curb:
 			return mouth + 2.8
 		return -2.4
-	# Orthogonal: asphalt overlaps the pad; curb tip matches arc tip (+0.15).
+	# Orthogonal: asphalt overlaps the pad; curb overlaps junction arc tip.
 	if _node_wants_ortho_fillets(node):
 		var ah := _asphalt_half_for_node(node)
-		var return_r := 3.2
-		var asphalt_r := clampf(return_r - 1.05, 1.6, 2.6)
-		var tip := maxf(ah - asphalt_r, 0.4)
-		return tip + 0.15 if for_curb else tip - 0.45
+		var sh := _shoulder_half_for_node(node)
+		var return_r := 3.0
+		var curb_span := sh - ah
+		var asphalt_r := clampf(return_r - curb_span, 1.6, 2.5)
+		var shoulder_r := asphalt_r + curb_span
+		var tip := maxf(sh - shoulder_r - 0.55, 0.15)
+		return tip if for_curb else maxf(ah - asphalt_r, 0.2) - 0.45
 	if for_curb:
 		return mouth + 0.15
 	return -1.1
@@ -1589,11 +1623,13 @@ func _junction(node: Dictionary) -> Node3D:
 		var ap: Dictionary = approach_variant
 		asphalt_half = maxf(asphalt_half, float(ap.asphalt_half))
 		shoulder_half = maxf(shoulder_half, float(ap.shoulder_half))
-	# Orthogonal (axis or rotated): rounded asphalt pad only. Corner curbs are owned
-	# by each road's edge-curb polyline in `_road_mesh` — never separate crescents.
+	# Orthogonal: rounded asphalt pad + one junction-owned curb ring (concentric).
+	# Per-edge corner ribbons/annuli left blunt tabs at every arc tip on White-Queen.
 	if _approaches_are_orthogonal(approaches):
-		var return_r := 2.8
-		var asphalt_r := clampf(return_r - (shoulder_half - asphalt_half), 1.6, 2.5)
+		var return_r := 3.0
+		var curb_span := shoulder_half - asphalt_half
+		var asphalt_r := clampf(return_r - curb_span, 1.6, 2.5)
+		var shoulder_r := asphalt_r + curb_span
 		var frame: Dictionary = _junction_frame(approaches)
 		var asphalt_outline := _rounded_box_ccw(
 			Vector2(pos.x, pos.z), frame.e0, frame.e1, asphalt_half, asphalt_r
@@ -1601,6 +1637,13 @@ func _junction(node: Dictionary) -> Node3D:
 		var pad := _mesh_instance(_filled_polygon_2d(asphalt_outline, pos.y + 0.008), asphalt_color, 0.88)
 		pad.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		root.add_child(pad)
+		# Only axis-aligned review crossings get the curb ring (rotated diamond
+		# arterials stay asphalt-only to avoid cream wraps).
+		if _node_wants_axis_fillets(node):
+			_add_curb_ring_oriented(
+				root, pos, frame.e0, frame.e1,
+				asphalt_half, shoulder_half, asphalt_r, shoulder_r
+			)
 		return root
 	# Other: ribbon overlap. No cream fans.
 	return root
@@ -1675,37 +1718,45 @@ func _add_curb_ring_oriented(
 	asphalt_half: float, shoulder_half: float,
 	asphalt_r: float, shoulder_r: float
 ) -> void:
-	# Filled quarter-annulus returns matching edge-curb width. Raised + unshaded so they
-	# stay visible and meet the edge-curb tips at the tangent points.
+	# Curb as a constant-width ribbon along the outer shoulder arc — NOT a filled
+	# quarter-annulus (radial end faces of the fill read as blunt tabs).
 	var c := Vector2(pos.x, pos.z)
 	var t := shoulder_half - shoulder_r
-	var steps := 14
+	var mid_r := (asphalt_r + shoulder_r) * 0.5
+	var curb_w := maxf(shoulder_r - asphalt_r, 0.35)
+	var steps := 20
+	# Tiny extend only — large extends fanned into scalloped wedges on White-Queen.
+	var extend := 0.06
 	var corners: Array = [
 		{"s0": 1.0, "s1": -1.0, "a0": -PI * 0.5, "a1": 0.0},
 		{"s0": 1.0, "s1": 1.0, "a0": 0.0, "a1": PI * 0.5},
 		{"s0": -1.0, "s1": 1.0, "a0": PI * 0.5, "a1": PI},
 		{"s0": -1.0, "s1": -1.0, "a0": PI, "a1": PI * 1.5},
 	]
+	var curb_color := Color(0.40, 0.38, 0.34)
 	for corner_variant in corners:
 		var corner: Dictionary = corner_variant
 		var s0 := float(corner.s0)
 		var s1 := float(corner.s1)
 		var fc := c + e0 * (s0 * t) + e1 * (s1 * t)
-		var a0 := float(corner.a0)
-		var a1 := float(corner.a1)
-		var poly := PackedVector2Array()
+		var a0 := float(corner.a0) - extend
+		var a1 := float(corner.a1) + extend
+		var arc := PackedVector3Array()
 		for s_i in range(steps + 1):
 			var u := float(s_i) / float(steps)
 			var ang := lerpf(a0, a1, u)
-			var local := Vector2(cos(ang), sin(ang)) * shoulder_r
-			poly.append(fc + e0 * local.x + e1 * local.y)
-		for s_i in range(steps + 1):
-			var u2 := float(s_i) / float(steps)
-			var ang2 := lerpf(a1, a0, u2)
-			var local2 := Vector2(cos(ang2), sin(ang2)) * asphalt_r
-			poly.append(fc + e0 * local2.x + e1 * local2.y)
-		var rim := _mesh_instance(_filled_polygon_2d(poly, pos.y + 0.03), Color(0.40, 0.38, 0.34), 0.92)
+			var local := Vector2(cos(ang), sin(ang)) * mid_r
+			var p := fc + e0 * local.x + e1 * local.y
+			arc.append(Vector3(p.x, pos.y, p.y))
+		# Full-width ribbon (no end taper) — arm curbs overlap the tips via a
+		# slightly smaller arm inset so ends are buried, not feathered fans.
+		var rim := _mesh_instance(
+			_edge_line_tapered(arc, 0.0, curb_w, 0.03, [], false, false, 0.0),
+			curb_color, 0.92
+		)
 		rim.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		if rim.material_override != null:
+			rim.material_override.cull_mode = BaseMaterial3D.CULL_DISABLED
 		root.add_child(rim)
 
 
@@ -1915,15 +1966,16 @@ func _acute_merge_pad_2d(center: Vector3, approaches: Array) -> PackedVector2Arr
 	if b_right.dot(a_dir) < 0.0:
 		b_in = -b_right
 	# Long CS-style merge taper kept inside both half-widths.
-	var taper_len := 32.0
-	var steps := 26
+	var taper_len := 42.0
+	var steps := 32
 	var left := PackedVector2Array()
 	var right_side := PackedVector2Array()
 	for s_i in range(steps + 1):
 		var u := float(s_i) / float(steps)
+		# Slow start, long thin tip — reads as a merge lane, not a hard gore wedge.
 		var ease := u * u * (3.0 - 2.0 * u)
-		ease = 1.0 - pow(1.0 - ease, 1.25)
-		var w_scale := lerpf(0.98, 0.03, ease)
+		ease = 1.0 - pow(1.0 - ease, 1.55)
+		var w_scale := lerpf(0.98, 0.02, ease)
 		var along := u * taper_len
 		left.append(c + a_dir * along + a_in * (a_half * w_scale))
 		right_side.append(c + b_dir * along + b_in * (b_half * w_scale))
@@ -2860,7 +2912,21 @@ func _ribbon_simple(points: PackedVector3Array, width: float, lift: float) -> Ar
 func _ribbon_tapered(
 	points: PackedVector3Array, width: float, lift: float, taper_start: bool, taper_end: bool
 ) -> ArrayMesh:
-	# Ramp asphalt that narrows into acute merges (CS-style merge taper silhouette).
+	# One-sided CS merge taper: outer edge stays near full half-width; gore-side
+	# edge collapses so the silhouette reads as a merge lane (not a pinched tip).
+	return _ribbon_tapered_sided(points, width, lift, taper_start, taper_end, 0.0)
+
+
+func _ribbon_tapered_sided(
+	points: PackedVector3Array,
+	width: float,
+	lift: float,
+	taper_start: bool,
+	taper_end: bool,
+	gore_sign: float
+) -> ArrayMesh:
+	# gore_sign: +1 taper the +right edge, -1 taper the -right edge, 0 = auto
+	# (pick the side that moves toward the peer approach at each tapered end).
 	var st := SurfaceTool.new()
 	st.begin(Mesh.PRIMITIVE_TRIANGLES)
 	if points.size() < 2:
@@ -2870,8 +2936,8 @@ func _ribbon_tapered(
 		st.generate_normals()
 		return st.commit()
 	var total := _polyline_length(points)
-	var taper_len := minf(34.0, total * 0.7)
-	var rights := _rights(points)
+	var taper_len := minf(44.0, total * 0.78)
+	var rights: Array = _stable_rights(points)
 	var half0 := width * 0.5
 	var cum := 0.0
 	for i in range(points.size() - 1):
@@ -2883,30 +2949,37 @@ func _ribbon_tapered(
 		var dist_a := cum
 		var dist_b := cum + seg
 		cum = dist_b
-		var scale_a := 1.0
-		var scale_b := 1.0
+		var thin_a := 1.0
+		var thin_b := 1.0
 		if taper_start and taper_len > 0.1:
 			var ua := clampf(dist_a / taper_len, 0.0, 1.0)
 			var ub := clampf(dist_b / taper_len, 0.0, 1.0)
-			# Ease-in so the merge reads as a long taper, not a hard step.
-			scale_a = maxf(0.06, ua * ua * (3.0 - 2.0 * ua))
-			scale_b = maxf(0.06, ub * ub * (3.0 - 2.0 * ub))
+			thin_a = minf(thin_a, maxf(0.04, pow(ua, 1.35) * ua * (3.0 - 2.0 * ua)))
+			thin_b = minf(thin_b, maxf(0.04, pow(ub, 1.35) * ub * (3.0 - 2.0 * ub)))
 		if taper_end and taper_len > 0.1:
 			var ua2 := clampf((total - dist_a) / taper_len, 0.0, 1.0)
 			var ub2 := clampf((total - dist_b) / taper_len, 0.0, 1.0)
-			var sa2 := maxf(0.06, ua2 * ua2 * (3.0 - 2.0 * ua2))
-			var sb2 := maxf(0.06, ub2 * ub2 * (3.0 - 2.0 * ub2))
-			scale_a = minf(scale_a, sa2)
-			scale_b = minf(scale_b, sb2)
-		var ra: Vector3 = rights[i] * half0 * scale_a
-		var rb: Vector3 = rights[i + 1] * half0 * scale_b
+			thin_a = minf(thin_a, maxf(0.04, pow(ua2, 1.35) * ua2 * (3.0 - 2.0 * ua2)))
+			thin_b = minf(thin_b, maxf(0.04, pow(ub2, 1.35) * ub2 * (3.0 - 2.0 * ub2)))
+		# One-sided: keep outer half near full; collapse gore half.
+		var g := gore_sign
+		if absf(g) < 0.1:
+			g = 1.0  # default +right as gore; pad covers the true gore wedge
+		var left_scale_a := thin_a if g < 0.0 else lerpf(thin_a, 1.0, 0.82)
+		var right_scale_a := thin_a if g > 0.0 else lerpf(thin_a, 1.0, 0.82)
+		var left_scale_b := thin_b if g < 0.0 else lerpf(thin_b, 1.0, 0.82)
+		var right_scale_b := thin_b if g > 0.0 else lerpf(thin_b, 1.0, 0.82)
+		var ra_l: Vector3 = rights[i] * half0 * left_scale_a
+		var ra_r: Vector3 = rights[i] * half0 * right_scale_a
+		var rb_l: Vector3 = rights[i + 1] * half0 * left_scale_b
+		var rb_r: Vector3 = rights[i + 1] * half0 * right_scale_b
 		var lift_v := Vector3(0, lift, 0)
-		st.add_vertex(a - ra + lift_v)
-		st.add_vertex(b - rb + lift_v)
-		st.add_vertex(b + rb + lift_v)
-		st.add_vertex(a - ra + lift_v)
-		st.add_vertex(b + rb + lift_v)
-		st.add_vertex(a + ra + lift_v)
+		st.add_vertex(a - ra_l + lift_v)
+		st.add_vertex(b - rb_l + lift_v)
+		st.add_vertex(b + rb_r + lift_v)
+		st.add_vertex(a - ra_l + lift_v)
+		st.add_vertex(b + rb_r + lift_v)
+		st.add_vertex(a + ra_r + lift_v)
 	st.generate_normals()
 	return st.commit()
 
