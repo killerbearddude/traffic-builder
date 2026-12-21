@@ -531,63 +531,270 @@ func _refresh_roads(force: bool = false) -> void:
 	for edge_variant in network.edges:
 		var edge: Dictionary = edge_variant
 		road_root.add_child(_road_mesh(edge, int(edge.id) == selected_edge_id))
-		var points: PackedVector3Array = edge.points
-		if str(edge.kind) == "highway":
+		var points: PackedVector3Array = _visual_edge_points(edge)
+		if str(edge.kind) == "highway" and points.size() >= 2:
 			road_root.add_child(_deck(points))
-			if points[0].y > 3.5:
-				road_root.add_child(_pillar(points[0]))
-			if points[points.size() - 1].y > 3.5:
-				road_root.add_child(_pillar(points[points.size() - 1]))
-			if points[0].y > 4.5 and points[points.size() - 1].y > 4.5:
+			var raw: PackedVector3Array = edge.points
+			if raw[0].y > 3.5:
+				road_root.add_child(_pillar(raw[0]))
+			if raw[raw.size() - 1].y > 3.5:
+				road_root.add_child(_pillar(raw[raw.size() - 1]))
+			if raw[0].y > 4.5 and raw[raw.size() - 1].y > 4.5:
 				road_root.add_child(_rails(points))
 	for node_variant in network.nodes:
 		var node: Dictionary = node_variant
 		var edge_ids: Array = node.edges
-		if edge_ids.size() >= 3:
+		if edge_ids.size() >= 2:
 			road_root.add_child(_junction(node))
 	_set_status()
 
 
 func _road_mesh(edge: Dictionary, selected: bool = false) -> Node3D:
 	var root := Node3D.new()
-	var points: PackedVector3Array = edge.points
+	var points: PackedVector3Array = _visual_edge_points(edge)
+	if points.size() < 2:
+		return root
 	var oneway: bool = edge.oneway
 	var asphalt_w := 4.6 if oneway else 7.4
 	var shoulder_w := 6.0 if oneway else 9.4
 	var asphalt := Color(0.28, 0.42, 0.55) if selected else Color(0.15, 0.16, 0.17)
 	root.add_child(_mesh_instance(_ribbon(points, shoulder_w, -0.03), Color(0.42, 0.40, 0.36), 0.95))
 	root.add_child(_mesh_instance(_ribbon(points, asphalt_w, 0.0), asphalt, 0.82))
-	var edge_off := asphalt_w * 0.5 - 0.22
-	root.add_child(_mesh_instance(_edge_line(points, edge_off, 0.18, 0.045), Color(0.92, 0.92, 0.88), 0.4, true))
-	root.add_child(_mesh_instance(_edge_line(points, -edge_off, 0.18, 0.045), Color(0.92, 0.92, 0.88), 0.4, true))
-	if oneway:
-		root.add_child(_mesh_instance(_dashed(points, 0.12, 0.04), Color(0.92, 0.92, 0.88), 0.4, true))
-	else:
-		root.add_child(_mesh_instance(_dashed(points, 0.14, 0.04), Color(0.93, 0.78, 0.22), 0.4, true))
+	# Edge lines and dashes stop short of the join; the junction fill continues them.
+	var mark_points := _trim_polyline(points, 0.55, 0.55)
+	if mark_points.size() >= 2:
+		var edge_off := asphalt_w * 0.5 - 0.22
+		root.add_child(_mesh_instance(_edge_line(mark_points, edge_off, 0.18, 0.03), Color(0.92, 0.92, 0.88), 0.4, true))
+		root.add_child(_mesh_instance(_edge_line(mark_points, -edge_off, 0.18, 0.03), Color(0.92, 0.92, 0.88), 0.4, true))
+		if oneway:
+			root.add_child(_mesh_instance(_dashed(mark_points, 0.12, 0.035), Color(0.92, 0.92, 0.88), 0.4, true))
+		else:
+			root.add_child(_mesh_instance(_dashed(mark_points, 0.14, 0.035), Color(0.93, 0.78, 0.22), 0.4, true))
 	return root
 
 
-func _junction(node: Dictionary) -> MeshInstance3D:
-	var pos: Vector3 = node.pos
-	var radius := 5.0
+func _visual_edge_points(edge: Dictionary) -> PackedVector3Array:
+	var points: PackedVector3Array = edge.points
+	if points.size() < 2:
+		return points
+	var start_inset := _join_inset_for_node(int(edge.a), int(edge.id))
+	var end_inset := _join_inset_for_node(int(edge.b), int(edge.id))
+	return _trim_polyline(points, start_inset, end_inset)
+
+
+func _join_inset_for_node(node_id: int, _edge_id: int) -> float:
+	var node: Dictionary = _node_of(node_id)
+	if node.is_empty():
+		return 0.0
 	var edge_ids: Array = node.edges
+	if edge_ids.size() < 2:
+		return 0.0
+	# End ribbons at the join face so pavement is one continuous fill, not stacked slabs.
+	return maxf(_junction_radius(node), 0.9)
+
+
+func _junction(node: Dictionary) -> Node3D:
+	var root := Node3D.new()
+	var pos: Vector3 = node.pos
+	var approaches := _junction_approaches(node)
+	if approaches.is_empty():
+		return root
+	var shoulder_pts := PackedVector3Array()
+	var asphalt_pts := PackedVector3Array()
+	for i in range(approaches.size()):
+		var approach: Dictionary = approaches[i]
+		var next: Dictionary = approaches[(i + 1) % approaches.size()]
+		var dir: Vector3 = approach.dir
+		var right: Vector3 = approach.right
+		var inset: float = float(approach.inset)
+		var end := pos + dir * (inset + 0.55)
+		var s_half: float = float(approach.shoulder_half)
+		var a_half: float = float(approach.asphalt_half)
+		# Mouth samples plus rounded corner arcs so joins read as one paved surface.
+		shoulder_pts.append(end - right * s_half)
+		shoulder_pts.append(end + right * s_half)
+		asphalt_pts.append(end - right * a_half)
+		asphalt_pts.append(end + right * a_half)
+		var a0 := float(approach.angle)
+		var a1 := float(next.angle)
+		var delta := a1 - a0
+		while delta <= 0.0:
+			delta += TAU
+		if delta > PI + 0.01:
+			# Prefer the short outside corner between neighboring arms.
+			delta -= TAU
+		var steps := 5 if absf(delta) > 0.35 else 2
+		for step in range(steps + 1):
+			var t := float(step) / float(steps)
+			var ang := a0 + delta * t
+			var outward := Vector3(cos(ang), 0.0, sin(ang))
+			var s_r := maxf(s_half, float(next.shoulder_half)) + 0.75
+			var a_r := maxf(a_half, float(next.asphalt_half)) + 0.35
+			shoulder_pts.append(pos + outward * s_r)
+			asphalt_pts.append(pos + outward * a_r)
+	var shoulder_poly := _convex_hull_xz(shoulder_pts)
+	var asphalt_poly := _convex_hull_xz(asphalt_pts)
+	# Raise the join above road ribbons/edge lines so one paved surface covers the seam.
+	if shoulder_poly.size() >= 3:
+		root.add_child(_mesh_instance(_filled_polygon(shoulder_poly, pos.y + 0.012), Color(0.42, 0.40, 0.36), 0.95))
+	if asphalt_poly.size() >= 3:
+		root.add_child(_mesh_instance(_filled_polygon(asphalt_poly, pos.y + 0.04), Color(0.15, 0.16, 0.17), 0.82))
+	# Carry center markings through opposite arms so dashes do not die in a blank patch.
+	var used_pairs := {}
+	for i in range(approaches.size()):
+		var approach: Dictionary = approaches[i]
+		var dir: Vector3 = approach.dir
+		for j in range(i + 1, approaches.size()):
+			var other: Dictionary = approaches[j]
+			var other_dir: Vector3 = other.dir
+			if dir.dot(other_dir) > -0.7:
+				continue
+			var key := "%d:%d" % [mini(int(approach.edge_id), int(other.edge_id)), maxi(int(approach.edge_id), int(other.edge_id))]
+			if used_pairs.has(key):
+				continue
+			used_pairs[key] = true
+			var p0 := pos + other_dir * (float(other.inset) + 0.55)
+			var p1 := pos + dir * (float(approach.inset) + 0.55)
+			p0.y = pos.y
+			p1.y = pos.y
+			var mark := PackedVector3Array([p0, p1])
+			if bool(approach.oneway) or bool(other.oneway):
+				root.add_child(_mesh_instance(_edge_line(mark, 0.0, 0.12, 0.07), Color(0.92, 0.92, 0.88), 0.4, true))
+			else:
+				root.add_child(_mesh_instance(_edge_line(mark, 0.0, 0.14, 0.07), Color(0.93, 0.78, 0.22), 0.4, true))
+	return root
+
+
+func _junction_radius(node: Dictionary) -> float:
+	var radius := 2.6
+	var edge_ids: Array = node.edges
+	var dirs: Array = []
 	for edge_id in edge_ids:
 		var edge: Dictionary = _edge_of(int(edge_id))
-		if bool(edge.oneway):
-			radius = maxf(radius, 3.4)
-	var mesh := CylinderMesh.new()
-	mesh.top_radius = radius
-	mesh.bottom_radius = radius
-	mesh.height = 0.08
-	mesh.radial_segments = 20
-	var instance := MeshInstance3D.new()
-	instance.mesh = mesh
-	instance.position = Vector3(pos.x, pos.y + 0.01, pos.z)
-	var material := StandardMaterial3D.new()
-	material.albedo_color = Color(0.16, 0.17, 0.18)
-	material.roughness = 0.84
-	instance.material_override = material
-	return instance
+		if edge.is_empty():
+			continue
+		var half := 3.0 if bool(edge.oneway) else 3.7
+		if str(edge.kind) == "highway":
+			half = 4.1
+		radius = maxf(radius, half + 0.15)
+		var points: PackedVector3Array = edge.points
+		if points.size() < 2:
+			continue
+		var outward: Vector3
+		if int(edge.a) == int(node.id):
+			outward = points[mini(1, points.size() - 1)] - points[0]
+		else:
+			outward = points[maxi(points.size() - 2, 0)] - points[points.size() - 1]
+		var flat := Vector3(outward.x, 0.0, outward.z)
+		if flat.length() > 0.0001:
+			dirs.append(flat.normalized())
+	if edge_ids.size() >= 4:
+		radius += 0.15
+	# Simple through-joins stay tighter so a split road does not grow a huge pad.
+	if dirs.size() == 2 and float(dirs[0].dot(dirs[1])) < -0.85:
+		radius = minf(radius, 3.15)
+	return radius
+
+
+func _junction_approaches(node: Dictionary) -> Array:
+	var approaches: Array = []
+	var edge_ids: Array = node.edges
+	var inset := _junction_radius(node)
+	for edge_id in edge_ids:
+		var edge: Dictionary = _edge_of(int(edge_id))
+		if edge.is_empty():
+			continue
+		var points: PackedVector3Array = edge.points
+		if points.size() < 2:
+			continue
+		var outward: Vector3
+		if int(edge.a) == int(node.id):
+			outward = points[mini(1, points.size() - 1)] - points[0]
+		else:
+			outward = points[maxi(points.size() - 2, 0)] - points[points.size() - 1]
+		var flat := Vector3(outward.x, 0.0, outward.z)
+		if flat.length() < 0.0001:
+			continue
+		flat = flat.normalized()
+		var oneway: bool = edge.oneway
+		var asphalt_half := 2.3 if oneway else 3.7
+		var shoulder_half := 3.0 if oneway else 4.7
+		if str(edge.kind) == "highway":
+			asphalt_half = 3.7
+			shoulder_half = 4.8
+		var right := Vector3(-flat.z, 0.0, flat.x)
+		approaches.append({
+			"edge_id": int(edge.id),
+			"dir": flat,
+			"right": right,
+			"oneway": oneway,
+			"asphalt_half": asphalt_half,
+			"shoulder_half": shoulder_half,
+			"inset": inset,
+			"angle": atan2(flat.z, flat.x),
+		})
+	approaches.sort_custom(func(a: Dictionary, b: Dictionary) -> bool: return float(a.angle) < float(b.angle))
+	return approaches
+
+
+func _convex_hull_xz(points: PackedVector3Array) -> PackedVector3Array:
+	if points.size() <= 2:
+		return points
+	var pts: Array = []
+	for point in points:
+		pts.append(Vector2(point.x, point.z))
+	pts.sort_custom(func(a: Vector2, b: Vector2) -> bool:
+		if a.x == b.x:
+			return a.y < b.y
+		return a.x < b.x
+	)
+	var lower: Array = []
+	for p in pts:
+		while lower.size() >= 2 and _cross2(lower[lower.size() - 2], lower[lower.size() - 1], p) <= 0.0:
+			lower.pop_back()
+		lower.append(p)
+	var upper: Array = []
+	for i in range(pts.size() - 1, -1, -1):
+		var p: Vector2 = pts[i]
+		while upper.size() >= 2 and _cross2(upper[upper.size() - 2], upper[upper.size() - 1], p) <= 0.0:
+			upper.pop_back()
+		upper.append(p)
+	lower.pop_back()
+	upper.pop_back()
+	var hull := PackedVector3Array()
+	var y := points[0].y
+	for p in lower:
+		hull.append(Vector3(p.x, y, p.y))
+	for p in upper:
+		hull.append(Vector3(p.x, y, p.y))
+	return hull
+
+
+func _cross2(o: Vector2, a: Vector2, b: Vector2) -> float:
+	return (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x)
+
+
+func _filled_polygon(points: PackedVector3Array, y: float) -> ArrayMesh:
+	var st := SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	if points.size() < 3:
+		st.add_vertex(Vector3.ZERO)
+		st.add_vertex(Vector3.RIGHT * 0.01)
+		st.add_vertex(Vector3.FORWARD * 0.01)
+		st.generate_normals()
+		return st.commit()
+	var center := Vector3.ZERO
+	for point in points:
+		center += Vector3(point.x, y, point.z)
+	center /= float(points.size())
+	for i in range(points.size()):
+		var a: Vector3 = points[i]
+		var b: Vector3 = points[(i + 1) % points.size()]
+		st.add_vertex(center)
+		st.add_vertex(Vector3(a.x, y, a.z))
+		st.add_vertex(Vector3(b.x, y, b.z))
+	st.generate_normals()
+	return st.commit()
 
 
 func _edge_of(edge_id: int) -> Dictionary:
@@ -598,9 +805,16 @@ func _edge_of(edge_id: int) -> Dictionary:
 	return {}
 
 
+func _node_of(node_id: int) -> Dictionary:
+	for node_variant in network.nodes:
+		var node: Dictionary = node_variant
+		if int(node.id) == node_id:
+			return node
+	return {}
+
+
 func _deck(points: PackedVector3Array) -> MeshInstance3D:
-	var instance := _mesh_instance(_ribbon(points, 8.6, -0.55), Color(0.38, 0.39, 0.40), 0.9)
-	return instance
+	return _mesh_instance(_ribbon(points, 8.6, -0.55), Color(0.38, 0.39, 0.40), 0.9)
 
 
 func _rails(points: PackedVector3Array) -> Node3D:
@@ -636,6 +850,76 @@ func _mesh_instance(mesh: ArrayMesh, color: Color, roughness: float, unshaded: b
 	return instance
 
 
+func _trim_polyline(points: PackedVector3Array, start_inset: float, end_inset: float) -> PackedVector3Array:
+	if points.size() < 2:
+		return points
+	var total := _polyline_length(points)
+	var keep_start := clampf(start_inset, 0.0, total * 0.45)
+	var keep_end := clampf(end_inset, 0.0, total * 0.45)
+	if keep_start + keep_end >= total - 0.4:
+		# Extremely short visual segment: keep a tiny middle so the edge still renders.
+		var mid := points[0].lerp(points[points.size() - 1], 0.5)
+		var dir := points[points.size() - 1] - points[0]
+		if dir.length() < 0.001:
+			dir = Vector3.RIGHT
+		dir = dir.normalized() * 0.35
+		return PackedVector3Array([mid - dir, mid + dir])
+	var trimmed := _cut_polyline_start(points, keep_start)
+	trimmed = _cut_polyline_end(trimmed, keep_end)
+	return trimmed
+
+
+func _cut_polyline_start(points: PackedVector3Array, inset: float) -> PackedVector3Array:
+	if inset <= 0.001:
+		return points
+	var remaining := inset
+	var out := PackedVector3Array()
+	for i in range(points.size() - 1):
+		var a: Vector3 = points[i]
+		var b: Vector3 = points[i + 1]
+		var seg := a.distance_to(b)
+		if seg < 0.0001:
+			continue
+		if remaining > seg:
+			remaining -= seg
+			continue
+		var t := remaining / seg
+		out.append(a.lerp(b, t))
+		for j in range(i + 1, points.size()):
+			out.append(points[j])
+		return out
+	return points
+
+
+func _cut_polyline_end(points: PackedVector3Array, inset: float) -> PackedVector3Array:
+	if inset <= 0.001:
+		return points
+	var remaining := inset
+	var out := PackedVector3Array()
+	for i in range(points.size() - 1, 0, -1):
+		var a: Vector3 = points[i]
+		var b: Vector3 = points[i - 1]
+		var seg := a.distance_to(b)
+		if seg < 0.0001:
+			continue
+		if remaining > seg:
+			remaining -= seg
+			continue
+		var t := remaining / seg
+		for j in range(0, i):
+			out.append(points[j])
+		out.append(a.lerp(b, t))
+		return out
+	return points
+
+
+func _polyline_length(points: PackedVector3Array) -> float:
+	var total := 0.0
+	for i in range(points.size() - 1):
+		total += points[i].distance_to(points[i + 1])
+	return total
+
+
 func _edge_line(points: PackedVector3Array, offset: float, width: float, lift: float) -> ArrayMesh:
 	var st := SurfaceTool.new()
 	st.begin(Mesh.PRIMITIVE_TRIANGLES)
@@ -663,14 +947,14 @@ func _ribbon(points: PackedVector3Array, width: float, lift: float) -> ArrayMesh
 	var st := SurfaceTool.new()
 	st.begin(Mesh.PRIMITIVE_TRIANGLES)
 	var half := width * 0.5
-	var rights := _rights(points)
+	var rights := _mitred_rights(points, half)
 	for i in range(points.size() - 1):
 		var a: Vector3 = points[i]
 		var b: Vector3 = points[i + 1]
 		if a.distance_to(b) < 0.0001:
 			continue
-		var ra: Vector3 = rights[i] * half
-		var rb: Vector3 = rights[i + 1] * half
+		var ra: Vector3 = rights[i]
+		var rb: Vector3 = rights[i + 1]
 		var lift_v := Vector3(0, lift, 0)
 		var a0 := a - ra + lift_v
 		var a1 := a + ra + lift_v
@@ -689,20 +973,50 @@ func _ribbon(points: PackedVector3Array, width: float, lift: float) -> ArrayMesh
 func _rights(points: PackedVector3Array) -> Array:
 	var rights: Array = []
 	for i in range(points.size()):
-		var tangent: Vector3
-		if i == 0:
-			tangent = points[mini(1, points.size() - 1)] - points[0]
-		elif i == points.size() - 1:
-			tangent = points[i] - points[i - 1]
-		else:
-			tangent = points[i + 1] - points[i - 1]
-		var flat := Vector3(tangent.x, 0.0, tangent.z)
-		if flat.length() < 0.0001:
-			flat = Vector3.RIGHT
-		flat = flat.normalized()
-		var right := Vector3(-flat.z, 0.0, flat.x)
-		rights.append(right)
+		rights.append(_tangent_right(points, i))
 	return rights
+
+
+func _mitred_rights(points: PackedVector3Array, half_width: float) -> Array:
+	# Average adjacent segment normals and clamp miters so sharp bends stay continuous.
+	var rights: Array = []
+	for i in range(points.size()):
+		var right := _tangent_right(points, i)
+		if i > 0 and i < points.size() - 1:
+			var prev := points[i] - points[i - 1]
+			var next := points[i + 1] - points[i]
+			var prev_flat := Vector3(prev.x, 0.0, prev.z)
+			var next_flat := Vector3(next.x, 0.0, next.z)
+			if prev_flat.length() > 0.0001 and next_flat.length() > 0.0001:
+				prev_flat = prev_flat.normalized()
+				next_flat = next_flat.normalized()
+				var r0 := Vector3(-prev_flat.z, 0.0, prev_flat.x)
+				var r1 := Vector3(-next_flat.z, 0.0, next_flat.x)
+				var miter := r0 + r1
+				if miter.length() > 0.0001:
+					miter = miter.normalized()
+					var denom := miter.dot(r1)
+					var scale := 1.0
+					if absf(denom) > 0.2:
+						scale = clampf(1.0 / denom, 0.65, 2.4)
+					right = miter * scale
+		rights.append(right * half_width)
+	return rights
+
+
+func _tangent_right(points: PackedVector3Array, i: int) -> Vector3:
+	var tangent: Vector3
+	if i == 0:
+		tangent = points[mini(1, points.size() - 1)] - points[0]
+	elif i == points.size() - 1:
+		tangent = points[i] - points[i - 1]
+	else:
+		tangent = points[i + 1] - points[i - 1]
+	var flat := Vector3(tangent.x, 0.0, tangent.z)
+	if flat.length() < 0.0001:
+		flat = Vector3.RIGHT
+	flat = flat.normalized()
+	return Vector3(-flat.z, 0.0, flat.x)
 
 
 func _dashed(points: PackedVector3Array, width: float, lift: float) -> ArrayMesh:
