@@ -199,19 +199,18 @@ func place_diamond(center: Vector3, yaw: float) -> bool:
 	_add_sampled(ids.north_junc, ids.south_junc, "arterial")
 	_add_sampled(ids.south_junc, ids.art_south, "arterial")
 
-	# Bezier handles only — endpoints are the ramp nodes.
-	# First handle stays near the highway tangent for a long merge/diverge taper.
+	# Node-to-node cubics: highway-side handle hugs the deck tangent; arterial side eases in.
 	_add_ramp(ids.west_ramp, ids.south_junc, center, yaw, [
-		Vector3(-16.0, DECK_Y, 1.6), Vector3(-6.5, 2.8, 13.5),
+		Vector3(-14.5, DECK_Y, 1.1), Vector3(-4.5, 2.2, 14.5),
 	])
 	_add_ramp(ids.south_junc, ids.east_ramp, center, yaw, [
-		Vector3(6.5, 2.8, 13.5), Vector3(16.0, DECK_Y, 1.6),
+		Vector3(4.5, 2.2, 14.5), Vector3(14.5, DECK_Y, 1.1),
 	])
 	_add_ramp(ids.east_ramp, ids.north_junc, center, yaw, [
-		Vector3(16.0, DECK_Y, -1.6), Vector3(6.5, 2.8, -13.5),
+		Vector3(14.5, DECK_Y, -1.1), Vector3(4.5, 2.2, -14.5),
 	])
 	_add_ramp(ids.north_junc, ids.west_ramp, center, yaw, [
-		Vector3(-6.5, 2.8, -13.5), Vector3(-16.0, DECK_Y, -1.6),
+		Vector3(-4.5, 2.2, -14.5), Vector3(-14.5, DECK_Y, -1.1),
 	])
 
 	has_interchange = true

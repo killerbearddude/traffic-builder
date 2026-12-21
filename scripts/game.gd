@@ -596,18 +596,15 @@ func _join_inset_for_node(node_id: int, edge_id: int, for_curb: bool) -> float:
 	if edge_ids.size() < 2:
 		return 0.0
 	if _is_collinear_through(node):
-		return 0.05
-	# Asphalt overlaps for a continuous sheet; curb/marks stop at the curb-return mouth.
-	if not for_curb:
-		return 0.2
+		# Overlap collinear ribbons slightly so through-joins do not show a seam gap.
+		return 0.0 if for_curb else 0.0
+	# Cities-style: both asphalt and curb stop at the junction mouth; one junction mesh fills the box.
 	return _curb_mouth_inset(node, edge_id)
 
 
 func _curb_mouth_inset(node: Dictionary, edge_id: int) -> float:
-	# Mouth = crossing half-width + curb radius so corners can be widely rounded.
-	var cross := _crossing_half_width(node, edge_id)
-	var radius := _curb_radius_for_dirs(_approach_dirs(node))
-	return cross + radius
+	# Mouth at the crossing road's half-width — junction pad stays box-sized like Cities: Skylines.
+	return _crossing_half_width(node, edge_id)
 
 
 func _crossing_half_width(node: Dictionary, self_edge_id: int = -1) -> float:
@@ -634,7 +631,6 @@ func _crossing_half_width(node: Dictionary, self_edge_id: int = -1) -> float:
 
 
 func _approach_dirs(node: Dictionary) -> Array:
-	# Lightweight direction list — no inset — used for radius / collinear checks.
 	var dirs: Array = []
 	var edge_ids: Array = node.edges
 	for edge_id in edge_ids:
@@ -659,22 +655,22 @@ func _approach_dirs(node: Dictionary) -> Array:
 
 
 func _curb_radius_for_dirs(dirs: Array) -> float:
+	# Modest radii only — large values read as circular pavement blobs.
 	if dirs.size() < 2:
-		return 2.8
-	# Size the curb mouth for the hungriest corner at this node (acute merges need the longest taper).
-	var need := 2.8
+		return 2.2
+	var need := 2.2
 	for i in range(dirs.size()):
 		var a: Vector3 = dirs[i].dir
 		var b: Vector3 = dirs[(i + 1) % dirs.size()].dir
 		var d := a.dot(b)
 		if d < -0.78:
 			continue
-		if d > 0.15:
-			need = maxf(need, 6.5)
-		elif d > -0.35:
-			need = maxf(need, 3.6)
+		if d > 0.2:
+			need = maxf(need, 3.2)  # acute merge taper
+		elif d > -0.4:
+			need = maxf(need, 2.6)
 		else:
-			need = maxf(need, 3.0)
+			need = maxf(need, 2.3)
 	return need
 
 
@@ -688,6 +684,7 @@ func _is_collinear_through(node: Dictionary) -> bool:
 
 
 func _junction(node: Dictionary) -> Node3D:
+	# Cities: Skylines-style node pad: continuous pavement in the box, corners cut with modest curb returns.
 	var root := Node3D.new()
 	var pos: Vector3 = node.pos
 	var approaches := _junction_approaches(node)
@@ -697,25 +694,79 @@ func _junction(node: Dictionary) -> Node3D:
 		return root
 	var asphalt_color := Color(0.13, 0.135, 0.14)
 	var shoulder_color := Color(0.40, 0.38, 0.34)
-	# Tiny center seal so overlapping ribbons cannot leave a pin-hole of grass.
-	if approaches.size() >= 3:
-		var seal_r := 1.6
-		for approach in approaches:
-			seal_r = maxf(seal_r, float(approach.asphalt_half) * 0.45)
-		root.add_child(_mesh_instance(_disk(pos, seal_r, pos.y + 0.001), asphalt_color, 0.88))
-	for i in range(approaches.size()):
+	var asphalt_poly := PackedVector3Array()
+	var n := approaches.size()
+	for i in range(n):
 		var approach: Dictionary = approaches[i]
-		var next: Dictionary = approaches[(i + 1) % approaches.size()]
+		var next: Dictionary = approaches[(i + 1) % n]
+		var a_half: float = float(approach.asphalt_half)
+		var next_a: float = float(next.asphalt_half)
+		var s_half: float = float(approach.shoulder_half)
+		var next_s: float = float(next.shoulder_half)
+		var fillet_r := _fillet_radius(approach, next, a_half, next_a)
+		# Shorten the mouth chord by the curb radius so the arc can round the corner (rounded-rect style).
+		var trim_a := minf(fillet_r, a_half * 0.85)
+		var mouth_a: Vector3 = pos + approach.dir * float(approach.inset)
+		var left_a: Vector3 = mouth_a - approach.right * a_half + approach.right * trim_a
+		var right_a: Vector3 = mouth_a + approach.right * a_half - approach.right * trim_a
+		left_a.y = pos.y
+		right_a.y = pos.y
+		asphalt_poly.append(left_a)
+		asphalt_poly.append(right_a)
 		if float(approach.dir.dot(next.dir)) < -0.78:
 			continue
-		_add_corner_fillet(root, pos, approach, next, asphalt_color, shoulder_color)
+		# Build a temporary approach pair whose mouths sit at the shortened corner points.
+		var corner_a := approach.duplicate()
+		var corner_b := next.duplicate()
+		# Offset mouths outward by fillet_r so circular returns land on the shortened corners.
+		corner_a["inset"] = float(approach.inset) + fillet_r
+		corner_b["inset"] = float(next.inset) + fillet_r
+		var a_arc := _curb_fillet_arc(pos, corner_a, corner_b, a_half, next_a, fillet_r, 12)
+		for p in a_arc:
+			var pt: Vector3 = p
+			pt.y = pos.y
+			asphalt_poly.append(pt)
+		var s_arc := _curb_fillet_arc(pos, corner_a, corner_b, s_half, next_s, fillet_r + (s_half - a_half), 12)
+		var mouth_b: Vector3 = pos + next.dir * (float(next.inset) + fillet_r)
+		var b_left: Vector3 = mouth_b - next.right * next_a
+		var s_right: Vector3 = mouth_a + approach.dir * fillet_r + approach.right * s_half
+		var s_left: Vector3 = mouth_b - next.right * next_s
+		b_left.y = pos.y
+		s_right.y = pos.y
+		s_left.y = pos.y
+		if not s_arc.is_empty() and not a_arc.is_empty():
+			var inner_rim := PackedVector3Array()
+			inner_rim.append(right_a)
+			for p in a_arc:
+				var pt2: Vector3 = p
+				pt2.y = pos.y
+				inner_rim.append(pt2)
+			inner_rim.append(b_left)
+			var outer_rim := PackedVector3Array()
+			outer_rim.append(s_right)
+			for p in s_arc:
+				var pt3: Vector3 = p
+				pt3.y = pos.y
+				outer_rim.append(pt3)
+			outer_rim.append(s_left)
+			if outer_rim.size() == inner_rim.size():
+				root.add_child(_mesh_instance(_border_strip_paired(inner_rim, outer_rim, pos.y + 0.002), shoulder_color, 0.92))
+			var edge_pts := PackedVector3Array()
+			edge_pts.append(right_a)
+			for p in a_arc:
+				var pt4: Vector3 = p
+				pt4.y = pos.y
+				edge_pts.append(pt4)
+			edge_pts.append(b_left)
+			root.add_child(_mesh_instance(_smooth_edge_strip(edge_pts, 0.1, pos.y + 0.032), Color(0.93, 0.93, 0.90), 0.4, true))
+	if asphalt_poly.size() >= 3:
+		root.add_child(_mesh_instance(_filled_polygon(asphalt_poly, pos.y + 0.003), asphalt_color, 0.88))
 	return root
 
 
 func _junction_approaches(node: Dictionary) -> Array:
 	var approaches: Array = []
 	var edge_ids: Array = node.edges
-	var radius := _curb_radius_for_dirs(_approach_dirs(node))
 	for edge_id in edge_ids:
 		var edge: Dictionary = _edge_of(int(edge_id))
 		if edge.is_empty():
@@ -739,7 +790,7 @@ func _junction_approaches(node: Dictionary) -> Array:
 			asphalt_half = 3.7
 			shoulder_half = 4.8
 		var right := Vector3(-flat.z, 0.0, flat.x)
-		var inset := _crossing_half_width(node, int(edge.id)) + radius
+		var inset := _crossing_half_width(node, int(edge.id))
 		approaches.append({
 			"edge_id": int(edge.id),
 			"dir": flat,
@@ -754,82 +805,14 @@ func _junction_approaches(node: Dictionary) -> Array:
 	return approaches
 
 
-func _add_corner_fillet(root: Node3D, center: Vector3, approach: Dictionary, next: Dictionary, asphalt_color: Color, shoulder_color: Color) -> void:
-	var a_half: float = float(approach.asphalt_half)
-	var s_half: float = float(approach.shoulder_half)
-	var next_a: float = float(next.asphalt_half)
-	var next_s: float = float(next.shoulder_half)
-	var fillet_r := _fillet_radius(approach, next, a_half, next_a)
-	var a_arc := _curb_fillet_arc(center, approach, next, a_half, next_a, fillet_r, 18)
-	var s_arc := _curb_fillet_arc(center, approach, next, s_half, next_s, fillet_r + (s_half - a_half), 18)
-	if a_arc.is_empty():
-		return
-	var mouth_in_a := maxf(float(approach.inset), a_half + fillet_r)
-	var mouth_in_b := maxf(float(next.inset), next_a + fillet_r)
-	var mouth_a: Vector3 = center + approach.dir * mouth_in_a
-	var mouth_b: Vector3 = center + next.dir * mouth_in_b
-	var a_right: Vector3 = mouth_a + approach.right * a_half
-	var b_left: Vector3 = mouth_b - next.right * next_a
-	var s_right: Vector3 = mouth_a + approach.right * s_half
-	var s_left: Vector3 = mouth_b - next.right * next_s
-	a_right.y = center.y
-	b_left.y = center.y
-	s_right.y = center.y
-	s_left.y = center.y
-	# Shallow asphalt pocket along the curb return — center continuity comes from road ribbons.
-	var bisector: Vector3 = (approach.dir as Vector3) + (next.dir as Vector3)
-	if bisector.length() < 0.001:
-		bisector = approach.right as Vector3
-	else:
-		bisector = bisector.normalized()
-	var chord: Vector3 = (a_right + b_left) * 0.5
-	var inner: Vector3 = chord - bisector * 0.9
-	inner.y = center.y
-	var asphalt_poly := PackedVector3Array()
-	asphalt_poly.append(a_right)
-	for p in a_arc:
-		var pt: Vector3 = p
-		pt.y = center.y
-		asphalt_poly.append(pt)
-	asphalt_poly.append(b_left)
-	asphalt_poly.append(inner)
-	root.add_child(_mesh_instance(_filled_polygon(asphalt_poly, center.y + 0.002), asphalt_color, 0.88))
-	# Open paired rim between asphalt arc and shoulder arc — no wrap-around wedges.
-	if not s_arc.is_empty():
-		var inner_rim := PackedVector3Array()
-		inner_rim.append(a_right)
-		for p in a_arc:
-			var pt2: Vector3 = p
-			pt2.y = center.y
-			inner_rim.append(pt2)
-		inner_rim.append(b_left)
-		var outer_rim := PackedVector3Array()
-		outer_rim.append(s_right)
-		for p in s_arc:
-			var pt3: Vector3 = p
-			pt3.y = center.y
-			outer_rim.append(pt3)
-		outer_rim.append(s_left)
-		if outer_rim.size() == inner_rim.size():
-			root.add_child(_mesh_instance(_border_strip_paired(inner_rim, outer_rim, center.y + 0.001), shoulder_color, 0.92))
-	var edge_pts := PackedVector3Array()
-	edge_pts.append(a_right)
-	for p in a_arc:
-		var pt4: Vector3 = p
-		pt4.y = center.y
-		edge_pts.append(pt4)
-	edge_pts.append(b_left)
-	root.add_child(_mesh_instance(_smooth_edge_strip(edge_pts, 0.09, center.y + 0.03), Color(0.93, 0.93, 0.90), 0.4, true))
-
-
 func _fillet_radius(approach: Dictionary, next: Dictionary, a_half: float, next_a: float) -> float:
 	var dot := float(approach.dir.dot(next.dir))
 	var base := minf(a_half, next_a)
-	if dot > 0.15:
-		return clampf(base * 1.55, 4.2, 6.5)  # long merge taper
-	if dot > -0.35:
-		return clampf(base * 0.95, 2.8, 4.2)
-	return clampf(base * 0.85, 2.6, 3.6)  # wide intersection corner
+	if dot > 0.2:
+		return clampf(base * 0.95, 2.6, 3.2)
+	if dot > -0.4:
+		return clampf(base * 0.7, 2.2, 2.8)
+	return clampf(base * 0.62, 2.0, 2.5)
 
 
 func _curb_fillet_arc(center: Vector3, approach: Dictionary, next: Dictionary, half: float, next_half: float, radius: float, steps: int) -> PackedVector3Array:
@@ -837,28 +820,27 @@ func _curb_fillet_arc(center: Vector3, approach: Dictionary, next: Dictionary, h
 	var dir_b: Vector3 = next.dir
 	var right_a: Vector3 = approach.right
 	var right_b: Vector3 = next.right
-	# Mouth sits at crossing width + this corner's fillet so the return matches the curb radius.
-	var mouth_in_a := maxf(float(approach.inset), half + radius)
-	var mouth_in_b := maxf(float(next.inset), next_half + radius)
-	var mouth_a: Vector3 = center + dir_a * mouth_in_a
-	var mouth_b: Vector3 = center + dir_b * mouth_in_b
+	var mouth_a: Vector3 = center + dir_a * float(approach.inset)
+	var mouth_b: Vector3 = center + dir_b * float(next.inset)
 	var start: Vector3 = mouth_a + right_a * half
 	var end: Vector3 = mouth_b - right_b * next_half
-	var bisector := dir_a + dir_b
+	var bisector: Vector3 = dir_a + dir_b
 	if bisector.length() < 0.001:
 		bisector = right_a
 	else:
 		bisector = bisector.normalized()
-	# Prefer a circular curb return; fall back to a smooth exterior bezier for awkward acute merges.
 	var p1: Vector3 = start + right_a * radius
 	var p2: Vector3 = end - right_b * radius
 	var hit: Variant = _intersect_xz(p1, dir_a, p2, dir_b)
 	if hit != null:
 		var fillet_c: Vector3 = hit as Vector3
 		fillet_c.y = center.y
+		var c_out := Vector3(fillet_c.x - center.x, 0.0, fillet_c.z - center.z)
 		var r0 := Vector2(start.x - fillet_c.x, start.z - fillet_c.z).length()
 		var r1 := Vector2(end.x - fillet_c.x, end.z - fillet_c.z).length()
-		if r0 >= 0.25 and r1 >= 0.25:
+		var ok_center := c_out.dot(bisector) >= 0.0 and r0 >= 0.25 and r1 >= 0.25
+		var ok_radius := maxf(r0, r1) <= radius * 1.55 and minf(r0, r1) >= radius * 0.5
+		if ok_center and ok_radius:
 			var a0 := atan2(start.z - fillet_c.z, start.x - fillet_c.x)
 			var a1 := atan2(end.z - fillet_c.z, end.x - fillet_c.x)
 			var delta := a1 - a0
@@ -873,7 +855,8 @@ func _curb_fillet_arc(center: Vector3, approach: Dictionary, next: Dictionary, h
 					delta = delta - TAU if delta > 0.0 else delta + TAU
 					mid = fillet_c + Vector3(cos(a0 + delta * 0.5), 0.0, sin(a0 + delta * 0.5)) * ((r0 + r1) * 0.5)
 					mid_out = Vector3(mid.x - center.x, 0.0, mid.z - center.z)
-				if mid_out.dot(bisector) >= 0.0 and absf(delta) <= PI * 1.05:
+				# Keep sweeps under ~130° so joins stay corner-local, not circular blobs.
+				if mid_out.dot(bisector) >= 0.0 and absf(delta) <= PI * 0.72:
 					var arc := PackedVector3Array()
 					for step in range(1, steps):
 						var t := float(step) / float(steps)
@@ -881,14 +864,16 @@ func _curb_fillet_arc(center: Vector3, approach: Dictionary, next: Dictionary, h
 						var rad := lerpf(r0, r1, t)
 						arc.append(Vector3(fillet_c.x + cos(ang) * rad, center.y, fillet_c.z + sin(ang) * rad))
 					return arc
-	# Bezier taper through the grass wedge (handles acute ramp merges cleanly).
-	var ctrl: Vector3 = (start + end) * 0.5 + bisector * radius
+	# Cities-style acute merge: short exterior easing, tiny bulge — closes notches without a blob.
+	var span := start.distance_to(end)
+	var bulge := clampf(minf(radius * 0.35, span * 0.22), 0.35, 1.4)
+	var ctrl: Vector3 = (start + end) * 0.5 + bisector * bulge
 	ctrl.y = center.y
 	var bezier_arc := PackedVector3Array()
 	for step in range(1, steps):
 		var u := float(step) / float(steps)
 		var omu := 1.0 - u
-		var pt := start * (omu * omu) + ctrl * (2.0 * omu * u) + end * (u * u)
+		var pt: Vector3 = start * (omu * omu) + ctrl * (2.0 * omu * u) + end * (u * u)
 		pt.y = center.y
 		bezier_arc.append(pt)
 	return bezier_arc
@@ -1087,15 +1072,6 @@ func _pillar(at: Vector3) -> MeshInstance3D:
 	material.albedo_color = Color(0.58, 0.58, 0.56)
 	pillar.material_override = material
 	return pillar
-
-
-func _disk(center: Vector3, radius: float, y: float) -> ArrayMesh:
-	var pts := PackedVector3Array()
-	var steps := 20
-	for i in range(steps):
-		var ang := TAU * float(i) / float(steps)
-		pts.append(Vector3(center.x + cos(ang) * radius, y, center.z + sin(ang) * radius))
-	return _filled_polygon(pts, y)
 
 
 func _mesh_instance(mesh: ArrayMesh, color: Color, roughness: float, unshaded: bool = false) -> MeshInstance3D:
