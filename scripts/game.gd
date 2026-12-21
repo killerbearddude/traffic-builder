@@ -814,10 +814,12 @@ func _junction(node: Dictionary) -> Node3D:
 		var pad := _mesh_instance(_filled_polygon_2d(asphalt_outline, pos.y + 0.008), asphalt_color, 0.88)
 		pad.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		root.add_child(pad)
-		# Cream returns as thin ribbons on the pad's rounded corners only (not floating
-		# grass crescents, not a mouth-crossing ring).
+		# Continuous cream along the rounded pad outline (outer offset by curb width).
+		# A full ring would cross lane mouths; instead only emit the four corner arcs
+		# whose endpoints are exactly the edge-curb tips (same tangent points).
 		var curb_w := shoulder_half - asphalt_half
 		var t := asphalt_half - asphalt_r
+		# Edge curbs sit at lateral offset (asphalt_half + curb_w/2); match that here.
 		var mid_r := asphalt_r + curb_w * 0.5
 		var steps := 12
 		var corners: Array = [

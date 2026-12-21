@@ -757,9 +757,9 @@ func _smooth_path_kinks() -> void:
 			continue
 		# Path continues as -t0 into t1; measure the bend.
 		var path_dot := (-t0).dot(t1)
-		# Soften gentle through-kinks (curve→road). Skip real corners (L ≈ 90°, path_dot~0)
-		# — forcing those onto a shared axis creates zigzags / X trash.
-		if path_dot < 0.75 or path_dot >= 0.9995:
+		# Soften through-kinks including the review curve connector (~45–50°). Skip
+		# real L corners (path_dot ~ 0) — those must keep their turn.
+		if path_dot < 0.55 or path_dot >= 0.9995:
 			continue
 		# Shared through-axis so both ends agree (blending each toward the other's
 		# old tangent preserved the kink angle).
@@ -768,7 +768,7 @@ func _smooth_path_kinks() -> void:
 			path_dir = t1
 		else:
 			path_dir = path_dir.normalized()
-		var blend := 16.0 if path_dot < 0.9 else (12.0 if path_dot < 0.97 else 9.0)
+		var blend := 18.0 if path_dot < 0.85 else (14.0 if path_dot < 0.97 else 9.0)
 		# Travel into the node along path_dir on e0; leave along path_dir on e1.
 		_blend_edge_end(e0, int(node.id), path_dir, blend)
 		_blend_edge_end(e1, int(node.id), -path_dir, blend)
