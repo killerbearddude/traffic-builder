@@ -15,6 +15,8 @@ var preview_root: Node3D
 var mode: String = "road"
 var playing: bool = false
 var testing: bool = false
+var selected_edge_id: int = -1
+const SAVE_PATH := "user://traffic_builder_layout.json"
 
 var yaw: float = 0.85
 var pitch: float = -0.72
@@ -45,8 +47,11 @@ var status_label: Label
 var tool_label: Label
 var road_button: Button
 var interchange_button: Button
+var delete_button: Button
 var play_button: Button
 var undo_button: Button
+var save_button: Button
+var load_button: Button
 
 var vehicle_nodes: Dictionary = {}
 var built_version: int = -1
@@ -83,10 +88,22 @@ func _unhandled_input(event: InputEvent) -> void:
 			_set_mode("road")
 		elif event.keycode == KEY_2:
 			_set_mode("interchange")
+		elif event.keycode == KEY_3:
+			_set_mode("delete")
 		elif event.keycode == KEY_Z and (event.ctrl_pressed or event.meta_pressed):
 			_undo()
+		elif event.keycode == KEY_S and (event.ctrl_pressed or event.meta_pressed):
+			api_save_layout()
+		elif event.keycode == KEY_O and (event.ctrl_pressed or event.meta_pressed):
+			api_load_layout()
+		elif event.keycode == KEY_DELETE or event.keycode == KEY_BACKSPACE:
+			if selected_edge_id != -1:
+				api_delete_selected()
 		elif event.keycode == KEY_ESCAPE:
 			_cancel_tool()
+			selected_edge_id = -1
+			_refresh_roads(true)
+			_set_status()
 
 
 func api_add_road(a: Vector3, b: Vector3) -> bool:
@@ -121,6 +138,65 @@ func api_place_interchange(center: Vector3, yaw_radians: float) -> bool:
 
 func api_undo() -> bool:
 	return _undo()
+
+
+func api_select_road_at(point: Vector3) -> int:
+	var edge_id := network.pick_edge(point)
+	selected_edge_id = edge_id
+	_refresh_roads(true)
+	_set_status()
+	return edge_id
+
+
+func api_delete_road(edge_id: int) -> bool:
+	if not network.has_edge(edge_id):
+		return false
+	_push_undo()
+	var removed := network.delete_road(edge_id)
+	if removed:
+		if not network.has_edge(selected_edge_id):
+			selected_edge_id = -1
+		_after_network_change()
+	else:
+		undo_stack.pop_back()
+	return removed
+
+
+func api_delete_selected() -> bool:
+	if selected_edge_id == -1:
+		return false
+	return api_delete_road(selected_edge_id)
+
+
+func api_save_layout(path: String = SAVE_PATH) -> bool:
+	var data := network.to_save_dict()
+	var json := JSON.stringify(data, "\t")
+	var file := FileAccess.open(path, FileAccess.WRITE)
+	if file == null:
+		return false
+	file.store_string(json)
+	_set_status()
+	return true
+
+
+func api_load_layout(path: String = SAVE_PATH) -> bool:
+	if not FileAccess.file_exists(path):
+		return false
+	var file := FileAccess.open(path, FileAccess.READ)
+	if file == null:
+		return false
+	var text := file.get_as_text()
+	var parsed: Variant = JSON.parse_string(text)
+	if typeof(parsed) != TYPE_DICTIONARY:
+		return false
+	_push_undo()
+	if not network.from_save_dict(parsed):
+		undo_stack.pop_back()
+		return false
+	selected_edge_id = -1
+	_cancel_tool()
+	_after_network_change()
+	return true
 
 
 func api_set_playing(on: bool) -> void:
@@ -180,6 +256,13 @@ func _on_mouse_button(event: InputEventMouseButton) -> void:
 				place_yaw = atan2(delta.z, delta.x)
 			api_place_interchange(place_center, place_yaw)
 			_clear_preview()
+		return
+
+	if mode == "delete":
+		if event.pressed:
+			var edge_id := api_select_road_at(point)
+			if edge_id != -1:
+				api_delete_selected()
 		return
 
 	if mode != "road":
@@ -362,7 +445,7 @@ func _build_ui() -> void:
 	add_child(layer)
 	var panel := PanelContainer.new()
 	panel.position = Vector2(16, 16)
-	panel.custom_minimum_size = Vector2(500, 168)
+	panel.custom_minimum_size = Vector2(560, 210)
 	layer.add_child(panel)
 	var box := VBoxContainer.new()
 	box.add_theme_constant_override("separation", 8)
@@ -383,14 +466,30 @@ func _build_ui() -> void:
 	interchange_button.text = "Place diamond"
 	interchange_button.pressed.connect(func(): _set_mode("interchange"))
 	row.add_child(interchange_button)
+	delete_button = Button.new()
+	delete_button.text = "Delete road"
+	delete_button.pressed.connect(func(): _set_mode("delete"))
+	row.add_child(delete_button)
 	play_button = Button.new()
 	play_button.text = "Play traffic"
 	play_button.pressed.connect(_toggle_play)
 	row.add_child(play_button)
+
+	var row2 := HBoxContainer.new()
+	row2.add_theme_constant_override("separation", 8)
+	box.add_child(row2)
 	undo_button = Button.new()
 	undo_button.text = "Undo"
 	undo_button.pressed.connect(_undo)
-	row.add_child(undo_button)
+	row2.add_child(undo_button)
+	save_button = Button.new()
+	save_button.text = "Save"
+	save_button.pressed.connect(func(): api_save_layout())
+	row2.add_child(save_button)
+	load_button = Button.new()
+	load_button.text = "Load"
+	load_button.pressed.connect(func(): api_load_layout())
+	row2.add_child(load_button)
 
 	tool_label = Label.new()
 	box.add_child(tool_label)
@@ -405,6 +504,10 @@ func _build_ui() -> void:
 func _set_mode(next_mode: String) -> void:
 	mode = next_mode
 	_cancel_tool()
+	if mode != "delete":
+		selected_edge_id = -1
+		_refresh_roads(true)
+	_set_status()
 
 
 func _toggle_play() -> void:
@@ -414,20 +517,20 @@ func _toggle_play() -> void:
 func _after_network_change() -> void:
 	traffic.reset()
 	traffic.playing = playing
-	_refresh_roads()
+	_refresh_roads(true)
 	_sync_vehicles()
 	_set_status()
 
 
-func _refresh_roads() -> void:
-	if built_version == network.version:
+func _refresh_roads(force: bool = false) -> void:
+	if not force and built_version == network.version:
 		return
 	built_version = network.version
 	for child in road_root.get_children():
 		child.queue_free()
 	for edge_variant in network.edges:
 		var edge: Dictionary = edge_variant
-		road_root.add_child(_road_mesh(edge))
+		road_root.add_child(_road_mesh(edge, int(edge.id) == selected_edge_id))
 		var points: PackedVector3Array = edge.points
 		if str(edge.kind) == "highway":
 			road_root.add_child(_deck(points))
@@ -445,14 +548,15 @@ func _refresh_roads() -> void:
 	_set_status()
 
 
-func _road_mesh(edge: Dictionary) -> Node3D:
+func _road_mesh(edge: Dictionary, selected: bool = false) -> Node3D:
 	var root := Node3D.new()
 	var points: PackedVector3Array = edge.points
 	var oneway: bool = edge.oneway
 	var asphalt_w := 4.6 if oneway else 7.4
 	var shoulder_w := 6.0 if oneway else 9.4
+	var asphalt := Color(0.28, 0.42, 0.55) if selected else Color(0.15, 0.16, 0.17)
 	root.add_child(_mesh_instance(_ribbon(points, shoulder_w, -0.03), Color(0.42, 0.40, 0.36), 0.95))
-	root.add_child(_mesh_instance(_ribbon(points, asphalt_w, 0.0), Color(0.15, 0.16, 0.17), 0.82))
+	root.add_child(_mesh_instance(_ribbon(points, asphalt_w, 0.0), asphalt, 0.82))
 	var edge_off := asphalt_w * 0.5 - 0.22
 	root.add_child(_mesh_instance(_edge_line(points, edge_off, 0.18, 0.045), Color(0.92, 0.92, 0.88), 0.4, true))
 	root.add_child(_mesh_instance(_edge_line(points, -edge_off, 0.18, 0.045), Color(0.92, 0.92, 0.88), 0.4, true))
@@ -804,7 +908,11 @@ func _ground_hit(screen: Vector2) -> Variant:
 func _set_status() -> void:
 	if status_label == null:
 		return
-	var mode_text := "Draw road" if mode == "road" else "Place diamond"
+	var mode_text := "Draw road"
+	if mode == "interchange":
+		mode_text = "Place diamond"
+	elif mode == "delete":
+		mode_text = "Delete road"
 	var play_text := "Playing" if playing else "Paused"
 	var stage_text := "Ready"
 	if mode == "road":
@@ -814,10 +922,16 @@ func _set_status() -> void:
 			stage_text = "Move to curve, then click to build"
 	elif placing:
 		stage_text = "Drag to aim the highway, release to place"
+	elif mode == "delete":
+		stage_text = "Click a road to remove it"
 	tool_label.text = "Tool: %s · %s" % [mode_text, stage_text]
-	hint_label.text = "Click or drag to set a road, move to curve it, click to build. Ends snap to roads and nodes. Place diamond, drag to aim, release. Undo removes the last road or interchange. Right-drag orbits, middle-drag pans, wheel zooms."
-	status_label.text = "%s · roads %d · vehicles %d · undo %d" % [
-		play_text, network.edge_count(), traffic.vehicles.size(), undo_stack.size()
+	hint_label.text = "Draw road: click or drag ends, curve, click to build. Delete road: click a road (diamond pieces remove the whole diamond). Save/Load keep the layout. Undo restores the last change. Right-drag orbits, middle-drag pans, wheel zooms."
+	status_label.text = "%s · roads %d · vehicles %d · undo %d%s" % [
+		play_text,
+		network.edge_count(),
+		traffic.vehicles.size(),
+		undo_stack.size(),
+		(" · selected %d" % selected_edge_id) if selected_edge_id != -1 else "",
 	]
 	if play_button:
 		play_button.text = "Pause traffic" if playing else "Play traffic"
@@ -825,5 +939,7 @@ func _set_status() -> void:
 		road_button.disabled = mode == "road"
 	if interchange_button:
 		interchange_button.disabled = mode == "interchange"
+	if delete_button:
+		delete_button.disabled = mode == "delete"
 	if undo_button:
 		undo_button.disabled = undo_stack.is_empty()

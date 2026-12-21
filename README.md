@@ -19,7 +19,9 @@ The project uses the Compatibility renderer so it can run without a high-end GPU
 - Roads have shoulders, lane width, edge lines, and a dashed center line. Junctions get a simple paved pad where three or more roads meet.
 - Place diamond: the one interchange in this slice. Click to set the center, drag to aim the highway, then release. The diamond is grade-separated: an elevated two-way highway, a ground arterial underneath, and four curved one-way ramps. Highway ends slope down so player roads can snap on.
 - Play traffic: cars follow lanes and curves, keep spacing, slow for turns and junctions, and use the ramps and bridge.
-- Undo removes the last road or interchange.
+- Delete road: click a road to remove that segment. Clicking any diamond piece removes the whole interchange. Undo brings it back.
+- Save and Load store the road layout so a built network can be restored later.
+- Undo removes the last build, delete, or load change.
 
 ## Controls
 
@@ -27,6 +29,9 @@ The project uses the Compatibility renderer so it can run without a high-end GPU
 | --- | --- |
 | Draw a curved road | Draw road, click or drag the ends, move to curve, click to build |
 | Place the diamond | Place diamond, left-click, drag to aim, release |
+| Delete a road | Delete road, then click the road (or Delete/Backspace after selecting) |
+| Save layout | Save, or Ctrl+S |
+| Load layout | Load, or Ctrl+O |
 | Undo | Undo, or Ctrl+Z |
 | Play or pause traffic | Play traffic, or Space |
 | Orbit camera | Right-drag |
@@ -46,4 +51,4 @@ A passing run prints `SLICE_CHECK_OK`.
 
 ## Limits
 
-This is not a city simulation. There is no economy, zoning, save system, or multiplayer. Curves are single bends, not freeform splines. Junctions use a paved pad rather than modeled curb returns. Traffic follows lanes and yields at junctions; it is not a full driver model. Only one diamond interchange can be placed; placing another replaces the first. Art is generated meshes.
+This is not a city simulation. There is no economy, zoning, or multiplayer. Curves are single bends, not freeform splines. Junctions use a paved pad rather than modeled curb returns. Traffic follows lanes and yields at junctions; it is not a full driver model. Only one diamond interchange can be placed; placing another replaces the first. Layout save/load covers the road network, not a full city save. Art is generated meshes.

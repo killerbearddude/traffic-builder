@@ -242,6 +242,143 @@ func edge_count() -> int:
 	return edges.size()
 
 
+func has_edge(edge_id: int) -> bool:
+	return not _edge(edge_id).is_empty()
+
+
+func pick_edge(point: Vector3, max_dist: float = 4.5) -> int:
+	var best_id := -1
+	var best_d := max_dist
+	for edge_variant in edges:
+		var edge: Dictionary = edge_variant
+		var projected: Dictionary = _project_on_polyline(point, edge.points)
+		var d: float = float(projected.distance)
+		# Prefer the flatter distance so elevated roads are still clickable from the ground ray.
+		var hit: Vector3 = projected.point
+		var flat := Vector2(point.x - hit.x, point.z - hit.z).length()
+		d = minf(d, flat)
+		if d < best_d:
+			best_d = d
+			best_id = int(edge.id)
+	return best_id
+
+
+func delete_road(edge_id: int) -> bool:
+	var edge: Dictionary = _edge(edge_id)
+	if edge.is_empty():
+		return false
+	if bool(edge.interchange):
+		_remove_interchange()
+		_prune_orphan_nodes()
+		_rebuild_lanes()
+		version += 1
+		return true
+	_delete_edge(edge_id)
+	_prune_orphan_nodes()
+	_rebuild_lanes()
+	version += 1
+	return true
+
+
+func to_save_dict() -> Dictionary:
+	var node_rows: Array = []
+	for node_variant in nodes:
+		var node: Dictionary = node_variant
+		var pos: Vector3 = node.pos
+		var edge_ids: Array = node.edges
+		node_rows.append({
+			"id": int(node.id),
+			"pos": [pos.x, pos.y, pos.z],
+			"edges": edge_ids.duplicate(),
+			"interchange": bool(node.interchange),
+		})
+	var edge_rows: Array = []
+	for edge_variant in edges:
+		var edge: Dictionary = edge_variant
+		var pts: Array = []
+		var points: PackedVector3Array = edge.points
+		for point in points:
+			pts.append([point.x, point.y, point.z])
+		edge_rows.append({
+			"id": int(edge.id),
+			"a": int(edge.a),
+			"b": int(edge.b),
+			"points": pts,
+			"kind": str(edge.kind),
+			"oneway": bool(edge.oneway),
+			"interchange": bool(edge.interchange),
+		})
+	return {
+		"format": 1,
+		"has_interchange": has_interchange,
+		"next_node_id": _next_node_id,
+		"next_edge_id": _next_edge_id,
+		"nodes": node_rows,
+		"edges": edge_rows,
+	}
+
+
+func from_save_dict(data: Dictionary) -> bool:
+	if data.is_empty() or not data.has("nodes") or not data.has("edges"):
+		return false
+	var loaded_nodes: Array = []
+	for node_variant in data.nodes:
+		var row: Dictionary = node_variant
+		var pos_arr: Array = row.pos
+		var edge_ids: Array = []
+		for edge_id_variant in row.edges:
+			edge_ids.append(int(edge_id_variant))
+		loaded_nodes.append({
+			"id": int(row.id),
+			"pos": Vector3(float(pos_arr[0]), float(pos_arr[1]), float(pos_arr[2])),
+			"edges": edge_ids,
+			"interchange": bool(row.interchange),
+		})
+	var loaded_edges: Array = []
+	for edge_variant in data.edges:
+		var row: Dictionary = edge_variant
+		var pts := PackedVector3Array()
+		for point_variant in row.points:
+			var point_arr: Array = point_variant
+			pts.append(Vector3(float(point_arr[0]), float(point_arr[1]), float(point_arr[2])))
+		loaded_edges.append({
+			"id": int(row.id),
+			"a": int(row.a),
+			"b": int(row.b),
+			"points": pts,
+			"kind": str(row.kind),
+			"oneway": bool(row.oneway),
+			"interchange": bool(row.interchange),
+		})
+	nodes = loaded_nodes
+	edges = loaded_edges
+	has_interchange = bool(data.get("has_interchange", false))
+	_next_node_id = int(data.get("next_node_id", 1))
+	_next_edge_id = int(data.get("next_edge_id", 1))
+	_rebuild_lanes()
+	version += 1
+	return true
+
+
+func _prune_orphan_nodes() -> void:
+	var kept: Array = []
+	for node_variant in nodes:
+		var node: Dictionary = node_variant
+		var edge_ids: Array = node.edges
+		if edge_ids.is_empty():
+			continue
+		kept.append(node)
+	nodes = kept
+	# Interchange flag only stays when interchange edges remain.
+	var any_interchange := false
+	for edge_variant in edges:
+		var edge: Dictionary = edge_variant
+		if bool(edge.interchange):
+			any_interchange = true
+			break
+	has_interchange = any_interchange
+
+
 func connected_components() -> int:
 	if nodes.is_empty():
 		return 0
