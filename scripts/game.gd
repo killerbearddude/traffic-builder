@@ -990,8 +990,7 @@ func _through_curb_inset(edge: Dictionary, at_start: bool) -> float:
 		if _owns_through_curb(node, int(edge.id)):
 			return -1.0
 		return 8.0  # non-owner fully yields the through strip
-	# Ortho: stop arm curb just short of the junction arc so square tips do not
-	# poke into the asphalt pad (those reads as blunt tabs on White-Queen).
+	# Ortho: arm curb tip at the junction corner-arc tangent.
 	if _node_wants_ortho_fillets(node):
 		var ah := _asphalt_half_for_node(node)
 		var sh := _shoulder_half_for_node(node)
@@ -999,7 +998,7 @@ func _through_curb_inset(edge: Dictionary, at_start: bool) -> float:
 		var curb_span := sh - ah
 		var asphalt_r := clampf(return_r - curb_span, 1.6, 2.5)
 		var shoulder_r := asphalt_r + curb_span
-		return maxf(sh - shoulder_r + 0.45, 0.5)
+		return maxf(sh - shoulder_r, 0.35)
 	if _node_has_acute_corner(node):
 		# Pull ALL curbs back at merges — tips were pale blobs on arterial/highway.
 		return _crossing_half_width(node, int(edge.id)) + 3.6
@@ -1406,7 +1405,7 @@ func _join_inset_for_node(node_id: int, edge_id: int, for_curb: bool) -> float:
 		if for_curb:
 			return mouth + 2.8
 		return -2.4
-	# Orthogonal: asphalt overlaps the pad; curb stops short of arc tip.
+	# Orthogonal: asphalt overlaps the pad; curb tip at corner-arc tangent.
 	if _node_wants_ortho_fillets(node):
 		var ah := _asphalt_half_for_node(node)
 		var sh := _shoulder_half_for_node(node)
@@ -1414,7 +1413,7 @@ func _join_inset_for_node(node_id: int, edge_id: int, for_curb: bool) -> float:
 		var curb_span := sh - ah
 		var asphalt_r := clampf(return_r - curb_span, 1.6, 2.5)
 		var shoulder_r := asphalt_r + curb_span
-		var tip := maxf(sh - shoulder_r + 0.45, 0.5)
+		var tip := maxf(sh - shoulder_r, 0.35)
 		return tip if for_curb else maxf(ah - asphalt_r, 0.2) - 0.45
 	if for_curb:
 		return mouth + 0.15
@@ -1624,8 +1623,8 @@ func _junction(node: Dictionary) -> Node3D:
 		var ap: Dictionary = approach_variant
 		asphalt_half = maxf(asphalt_half, float(ap.asphalt_half))
 		shoulder_half = maxf(shoulder_half, float(ap.shoulder_half))
-	# Orthogonal: rounded asphalt pad + one junction-owned curb ring (concentric).
-	# Per-edge corner ribbons/annuli left blunt tabs at every arc tip on White-Queen.
+	# Orthogonal: rounded asphalt pad + four grass-corner curb ribbons.
+	# (A closed curb loop across the mouths cut cream across every lane.)
 	if _approaches_are_orthogonal(approaches):
 		var return_r := 3.0
 		var curb_span := shoulder_half - asphalt_half
@@ -1638,8 +1637,6 @@ func _junction(node: Dictionary) -> Node3D:
 		var pad := _mesh_instance(_filled_polygon_2d(asphalt_outline, pos.y + 0.008), asphalt_color, 0.88)
 		pad.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		root.add_child(pad)
-		# Only axis-aligned review crossings get the curb ring (rotated diamond
-		# arterials stay asphalt-only to avoid cream wraps).
 		if _node_wants_axis_fillets(node):
 			_add_curb_ring_oriented(
 				root, pos, frame.e0, frame.e1,
@@ -1726,9 +1723,9 @@ func _add_curb_ring_oriented(
 	var mid_r := (asphalt_r + shoulder_r) * 0.5
 	var curb_w := maxf(shoulder_r - asphalt_r, 0.35)
 	var steps := 20
-	# Extend far enough to cover the arm-curb standoff (+0.45 inset) without
-	# fanning into scalloped wedges.
-	var extend := 0.18
+	# Slight tip feather under arm curbs; large extends fanned into wedges.
+	var extend := 0.1
+	var taper_tips := true
 	var corners: Array = [
 		{"s0": 1.0, "s1": -1.0, "a0": -PI * 0.5, "a1": 0.0},
 		{"s0": 1.0, "s1": 1.0, "a0": 0.0, "a1": PI * 0.5},
@@ -1750,10 +1747,11 @@ func _add_curb_ring_oriented(
 			var local := Vector2(cos(ang), sin(ang)) * mid_r
 			var p := fc + e0 * local.x + e1 * local.y
 			arc.append(Vector3(p.x, pos.y, p.y))
-		# Full-width ribbon (no end taper) — arm curbs overlap the tips via a
-		# slightly smaller arm inset so ends are buried, not feathered fans.
 		var rim := _mesh_instance(
-			_edge_line_tapered(arc, 0.0, curb_w, 0.03, [], false, false, 0.0),
+			_edge_line_tapered(
+				arc, 0.0, curb_w, 0.03, [],
+				taper_tips, taper_tips, maxf(curb_w * 1.6, 1.2)
+			),
 			curb_color, 0.92
 		)
 		rim.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
@@ -1822,25 +1820,34 @@ func _rounded_box_ccw(c: Vector2, e0: Vector2, e1: Vector2, ext: float, r: float
 	# Standard CCW rounded box: straight edges + quarter arcs.
 	# Corner order: SE → NE → NW → SW in the (e0, e1) frame.
 	var outline := PackedVector2Array()
-	var steps := 8
+	var steps := 10
+	var rr := clampf(r, 0.4, ext * 0.95)
 	var corners: Array = [
-		{"fc": c + e0 * (ext - r) - e1 * (ext - r), "a0": -PI * 0.5, "a1": 0.0},
-		{"fc": c + e0 * (ext - r) + e1 * (ext - r), "a0": 0.0, "a1": PI * 0.5},
-		{"fc": c - e0 * (ext - r) + e1 * (ext - r), "a0": PI * 0.5, "a1": PI},
-		{"fc": c - e0 * (ext - r) - e1 * (ext - r), "a0": PI, "a1": PI * 1.5},
+		{"fc": c + e0 * (ext - rr) - e1 * (ext - rr), "a0": -PI * 0.5, "a1": 0.0},
+		{"fc": c + e0 * (ext - rr) + e1 * (ext - rr), "a0": 0.0, "a1": PI * 0.5},
+		{"fc": c - e0 * (ext - rr) + e1 * (ext - rr), "a0": PI * 0.5, "a1": PI},
+		{"fc": c - e0 * (ext - rr) - e1 * (ext - rr), "a0": PI, "a1": PI * 1.5},
 	]
-	# Angles above assume e0=+X, e1=+Y. Remap via the local basis.
 	for i in range(4):
 		var corner: Dictionary = corners[i]
 		var fc: Vector2 = corner.fc
 		var local_a0: float = float(corner.a0)
 		var local_a1: float = float(corner.a1)
-		# Convert unit-circle directions from XY into e0/e1 frame.
 		for s_i in range(steps + 1):
 			var t := float(s_i) / float(steps)
 			var ang := lerpf(local_a0, local_a1, t)
-			var local := Vector2(cos(ang), sin(ang)) * r
+			var local := Vector2(cos(ang), sin(ang)) * rr
 			outline.append(fc + e0 * local.x + e1 * local.y)
+		# Straight edge from this corner's end to the next corner's start.
+		var next: Dictionary = corners[(i + 1) % 4]
+		var next_fc: Vector2 = next.fc
+		var next_a0: float = float(next.a0)
+		var end_pt := fc + e0 * cos(local_a1) * rr + e1 * sin(local_a1) * rr
+		var next_start := next_fc + e0 * cos(next_a0) * rr + e1 * sin(next_a0) * rr
+		var straight_steps := 4
+		for s_i in range(1, straight_steps + 1):
+			var u := float(s_i) / float(straight_steps)
+			outline.append(end_pt.lerp(next_start, u))
 	return outline
 
 
