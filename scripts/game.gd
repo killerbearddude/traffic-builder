@@ -990,7 +990,8 @@ func _through_curb_inset(edge: Dictionary, at_start: bool) -> float:
 		if _owns_through_curb(node, int(edge.id)):
 			return -1.0
 		return 8.0  # non-owner fully yields the through strip
-	# Ortho: arm curb overlaps the junction arc tip slightly so end faces hide.
+	# Ortho: stop arm curb just short of the junction arc so square tips do not
+	# poke into the asphalt pad (those reads as blunt tabs on White-Queen).
 	if _node_wants_ortho_fillets(node):
 		var ah := _asphalt_half_for_node(node)
 		var sh := _shoulder_half_for_node(node)
@@ -998,7 +999,7 @@ func _through_curb_inset(edge: Dictionary, at_start: bool) -> float:
 		var curb_span := sh - ah
 		var asphalt_r := clampf(return_r - curb_span, 1.6, 2.5)
 		var shoulder_r := asphalt_r + curb_span
-		return maxf(sh - shoulder_r - 0.55, 0.15)
+		return maxf(sh - shoulder_r + 0.45, 0.5)
 	if _node_has_acute_corner(node):
 		# Pull ALL curbs back at merges — tips were pale blobs on arterial/highway.
 		return _crossing_half_width(node, int(edge.id)) + 3.6
@@ -1405,7 +1406,7 @@ func _join_inset_for_node(node_id: int, edge_id: int, for_curb: bool) -> float:
 		if for_curb:
 			return mouth + 2.8
 		return -2.4
-	# Orthogonal: asphalt overlaps the pad; curb overlaps junction arc tip.
+	# Orthogonal: asphalt overlaps the pad; curb stops short of arc tip.
 	if _node_wants_ortho_fillets(node):
 		var ah := _asphalt_half_for_node(node)
 		var sh := _shoulder_half_for_node(node)
@@ -1413,7 +1414,7 @@ func _join_inset_for_node(node_id: int, edge_id: int, for_curb: bool) -> float:
 		var curb_span := sh - ah
 		var asphalt_r := clampf(return_r - curb_span, 1.6, 2.5)
 		var shoulder_r := asphalt_r + curb_span
-		var tip := maxf(sh - shoulder_r - 0.55, 0.15)
+		var tip := maxf(sh - shoulder_r + 0.45, 0.5)
 		return tip if for_curb else maxf(ah - asphalt_r, 0.2) - 0.45
 	if for_curb:
 		return mouth + 0.15
@@ -1725,8 +1726,9 @@ func _add_curb_ring_oriented(
 	var mid_r := (asphalt_r + shoulder_r) * 0.5
 	var curb_w := maxf(shoulder_r - asphalt_r, 0.35)
 	var steps := 20
-	# Tiny extend only — large extends fanned into scalloped wedges on White-Queen.
-	var extend := 0.06
+	# Extend far enough to cover the arm-curb standoff (+0.45 inset) without
+	# fanning into scalloped wedges.
+	var extend := 0.18
 	var corners: Array = [
 		{"s0": 1.0, "s1": -1.0, "a0": -PI * 0.5, "a1": 0.0},
 		{"s0": 1.0, "s1": 1.0, "a0": 0.0, "a1": PI * 0.5},

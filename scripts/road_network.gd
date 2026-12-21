@@ -179,9 +179,9 @@ func place_diamond(center: Vector3, yaw: float) -> bool:
 	var ids := {}
 	ids.west_end = _add_node(_xform(Vector3(-56, GROUND_Y, 0), center, yaw), true)
 	ids.west_top = _add_node(_xform(Vector3(-36, DECK_Y, 0), center, yaw), true)
-	ids.west_ramp = _add_node(_xform(Vector3(-22, DECK_Y, 0), center, yaw), true)
+	ids.west_ramp = _add_node(_xform(Vector3(-28, DECK_Y, 0), center, yaw), true)
 	ids.bridge = _add_node(_xform(Vector3(0, DECK_Y, 0), center, yaw), true)
-	ids.east_ramp = _add_node(_xform(Vector3(22, DECK_Y, 0), center, yaw), true)
+	ids.east_ramp = _add_node(_xform(Vector3(28, DECK_Y, 0), center, yaw), true)
 	ids.east_top = _add_node(_xform(Vector3(36, DECK_Y, 0), center, yaw), true)
 	ids.east_end = _add_node(_xform(Vector3(56, GROUND_Y, 0), center, yaw), true)
 	ids.art_north = _add_node(_xform(Vector3(0, GROUND_Y, -50), center, yaw), true)
@@ -199,19 +199,18 @@ func place_diamond(center: Vector3, yaw: float) -> bool:
 	_add_sampled(ids.north_junc, ids.south_junc, "arterial")
 	_add_sampled(ids.south_junc, ids.art_south, "arterial")
 
-	# Long highway taper (stay parallel to the deck), then arrive nearly perpendicular
-	# to the arterial so ~90° curb returns can form.
+	# Longer parallel run along the deck before peeling toward the arterial.
 	_add_ramp(ids.west_ramp, ids.south_junc, center, yaw, [
-		Vector3(-16.0, DECK_Y, 0.45), Vector3(-11.5, 0.25, 18.8),
+		Vector3(-18.0, DECK_Y, 1.1), Vector3(-9.0, 0.4, 17.0),
 	])
 	_add_ramp(ids.south_junc, ids.east_ramp, center, yaw, [
-		Vector3(11.5, 0.25, 18.8), Vector3(16.0, DECK_Y, 0.45),
+		Vector3(9.0, 0.4, 17.0), Vector3(18.0, DECK_Y, 1.1),
 	])
 	_add_ramp(ids.east_ramp, ids.north_junc, center, yaw, [
-		Vector3(16.0, DECK_Y, -0.45), Vector3(11.5, 0.25, -18.8),
+		Vector3(18.0, DECK_Y, -1.1), Vector3(9.0, 0.4, -17.0),
 	])
 	_add_ramp(ids.north_junc, ids.west_ramp, center, yaw, [
-		Vector3(-11.5, 0.25, -18.8), Vector3(-16.0, DECK_Y, -0.45),
+		Vector3(-9.0, 0.4, -17.0), Vector3(-18.0, DECK_Y, -1.1),
 	])
 
 	has_interchange = true
@@ -668,7 +667,7 @@ func _add_ramp(a_id: int, b_id: int, center: Vector3, yaw: float, handles: Array
 	var h1: Vector3 = _xform(handles[0], center, yaw)
 	var h2: Vector3 = _xform(handles[1], center, yaw)
 	var points := PackedVector3Array()
-	var steps := 48
+	var steps := 56
 	for i in range(steps + 1):
 		var t := float(i) / float(steps)
 		points.append(_bezier_cubic(start, h1, h2, finish, t))
