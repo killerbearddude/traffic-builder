@@ -799,19 +799,287 @@ func _smooth_path_kinks() -> void:
 			bend1 = false
 		# Longer blend on near-collinear joins so the bent arm does not re-kink
 		# where the cubic meets the untouched body.
-		var blend := 32.0 if path_dot < 0.85 else (28.0 if path_dot < 0.97 else 26.0)
+		var blend := 40.0 if path_dot < 0.85 else (38.0 if path_dot < 0.97 else 36.0)
+		# Curve→connector: even longer shared blend so offset curbs stay tangent.
+		if axis0 < 0.8 and axis1 < 0.8 and path_dot > 0.85:
+			blend = 48.0
 		if bend0:
 			_blend_edge_end(e0, int(node.id), path_dir, blend)
-			_pin_edge_end_tangent(e0, int(node.id), path_dir, 12.0)
+			_pin_edge_end_tangent(e0, int(node.id), path_dir, 20.0)
 		else:
 			_pin_edge_end_tangent(e0, int(node.id), -t0, 2.0)
 		if bend1:
 			_blend_edge_end(e1, int(node.id), -path_dir, blend)
-			_pin_edge_end_tangent(e1, int(node.id), -path_dir, 12.0)
+			_pin_edge_end_tangent(e1, int(node.id), -path_dir, 20.0)
 		else:
 			_pin_edge_end_tangent(e1, int(node.id), -t1, 2.0)
 	_smooth_polyline_body_kinks()
 	_ease_collinear_tip_curvature()
+	_chaikin_collinear_tips()
+	_unify_collinear_through_splines()
+
+
+func _unify_collinear_through_splines() -> void:
+	# Final pass: rebuild one cubic across each near-collinear deg-2 join and
+	# write the halves back onto both edges so asphalt/curb share one shape.
+	for node_variant in nodes:
+		var node: Dictionary = node_variant
+		if node.edges.size() != 2:
+			continue
+		var e0: Dictionary = _edge(int(node.edges[0]))
+		var e1: Dictionary = _edge(int(node.edges[1]))
+		if e0.is_empty() or e1.is_empty():
+			continue
+		if bool(e0.interchange) or bool(e1.interchange):
+			continue
+		if bool(e0.oneway) or bool(e1.oneway):
+			continue
+		if str(e0.kind) == "highway" or str(e1.kind) == "highway":
+			continue
+		var t0 := _tangent_out(e0, int(node.id))
+		var t1 := _tangent_out(e1, int(node.id))
+		if t0.length() < 0.001 or t1.length() < 0.001:
+			continue
+		if (-t0).dot(t1) < 0.92:
+			continue
+		_splice_shared_through_cubic(e0, e1, int(node.id), 36.0)
+
+
+func _splice_shared_through_cubic(
+	e0: Dictionary, e1: Dictionary, node_id: int, half_window: float
+) -> void:
+	# Walk away from the node on each edge, then replace the window with one cubic.
+	var side0 := _edge_points_away(e0, node_id)
+	var side1 := _edge_points_away(e1, node_id)
+	if side0.size() < 3 or side1.size() < 3:
+		return
+	var cut0 := _cut_away_prefix(side0, half_window)
+	var cut1 := _cut_away_prefix(side1, half_window)
+	if cut0.size() < 2 or cut1.size() < 2:
+		return
+	var a: Vector3 = cut0[cut0.size() - 1]
+	var b: Vector3 = cut1[cut1.size() - 1]
+	var node_pos: Vector3 = _node(node_id).pos
+	var span: float = a.distance_to(b)
+	if span < 4.0:
+		return
+	# Handles: leave a toward node_pos, arrive at b from node_pos.
+	var to_node_a: Vector3 = node_pos - a
+	to_node_a.y = 0.0
+	var from_node_b: Vector3 = b - node_pos
+	from_node_b.y = 0.0
+	if to_node_a.length() < 0.001 or from_node_b.length() < 0.001:
+		return
+	to_node_a = to_node_a.normalized()
+	from_node_b = from_node_b.normalized()
+	var h1: Vector3 = a + to_node_a * (span * 0.35)
+	var h2: Vector3 = b - from_node_b * (span * 0.35)
+	h1.y = a.y
+	h2.y = b.y
+	var steps := maxi(20, int(span / 0.7))
+	var mid := PackedVector3Array()
+	for s in range(steps + 1):
+		var u := float(s) / float(steps)
+		var omu := 1.0 - u
+		var p: Vector3 = (
+			a * (omu * omu * omu)
+			+ h1 * (3.0 * omu * omu * u)
+			+ h2 * (3.0 * omu * u * u)
+			+ b * (u * u * u)
+		)
+		p.y = lerpf(a.y, b.y, u)
+		mid.append(p)
+	for i in range(mid.size() - 1):
+		var step: Vector3 = mid[i + 1] - mid[i]
+		step.y = 0.0
+		if step.length() < 0.0001:
+			continue
+		var expect: Vector3 = b - a
+		expect.y = 0.0
+		if expect.length() > 0.001 and step.normalized().dot(expect.normalized()) < -0.15:
+			return
+	var closest_i := 0
+	var closest_d := INF
+	for i in range(mid.size()):
+		var d: float = Vector3(mid[i].x - node_pos.x, 0.0, mid[i].z - node_pos.z).length()
+		if d < closest_d:
+			closest_d = d
+			closest_i = i
+	var mid0 := PackedVector3Array()  # a → node
+	for i in range(closest_i + 1):
+		mid0.append(mid[i])
+	mid0[mid0.size() - 1] = node_pos
+	var mid1 := PackedVector3Array()  # node → b
+	mid1.append(node_pos)
+	for i in range(closest_i + 1, mid.size()):
+		mid1.append(mid[i])
+	_write_edge_through_half(e0, node_id, cut0, mid0, true)
+	_write_edge_through_half(e1, node_id, cut1, mid1, false)
+
+
+func _edge_points_away(edge: Dictionary, node_id: int) -> PackedVector3Array:
+	# Points ordered node → far.
+	var pts: PackedVector3Array = edge.points
+	if int(edge.a) == node_id:
+		return pts
+	var rev := PackedVector3Array()
+	for i in range(pts.size() - 1, -1, -1):
+		rev.append(pts[i])
+	return rev
+
+
+func _cut_away_prefix(away: PackedVector3Array, keep_near_len: float) -> PackedVector3Array:
+	# away is node→far. Skip the first keep_near_len meters; return far→…→cut
+	# so the last point is the cut nearest the node window.
+	if away.size() < 3:
+		return PackedVector3Array()
+	var remaining := keep_near_len
+	var cut_i := 0
+	for i in range(away.size() - 1):
+		var seg: float = away[i].distance_to(away[i + 1])
+		remaining -= seg
+		cut_i = i + 1
+		if remaining <= 0.0:
+			break
+	if cut_i >= away.size() - 1:
+		return PackedVector3Array()
+	var body := PackedVector3Array()
+	for i in range(away.size() - 1, cut_i - 1, -1):
+		body.append(away[i])
+	return body
+
+
+func _write_edge_through_half(
+	edge: Dictionary,
+	node_id: int,
+	far_to_cut: PackedVector3Array,
+	cubic_half: PackedVector3Array,
+	cubic_is_cut_to_node: bool
+) -> void:
+	# Build node→far, then store in edge.a/b order.
+	var node_to_far := PackedVector3Array()
+	if cubic_is_cut_to_node:
+		# cubic_half: cut→…→node. Reverse to node→cut.
+		for i in range(cubic_half.size() - 1, -1, -1):
+			node_to_far.append(cubic_half[i])
+	else:
+		# cubic_half: node→…→cut.
+		for p in cubic_half:
+			node_to_far.append(p)
+	# Append cut→far from far_to_cut (far→…→cut) reversed, skip cut.
+	for i in range(far_to_cut.size() - 2, -1, -1):
+		node_to_far.append(far_to_cut[i])
+	if node_to_far.size() < 3:
+		return
+	node_to_far[0] = _node(node_id).pos
+	var rebuilt: PackedVector3Array
+	if int(edge.a) == node_id:
+		rebuilt = _resample(node_to_far, SAMPLE)
+	else:
+		var far_to_node := PackedVector3Array()
+		for i in range(node_to_far.size() - 1, -1, -1):
+			far_to_node.append(node_to_far[i])
+		rebuilt = _resample(far_to_node, SAMPLE)
+	if rebuilt.size() >= 3:
+		edge.points = rebuilt
+
+
+func _chaikin_collinear_tips() -> void:
+	# Extra Chaikin on near-collinear tips so offset curbs lose the hard corner.
+	for node_variant in nodes:
+		var node: Dictionary = node_variant
+		if node.edges.size() != 2:
+			continue
+		var e0: Dictionary = _edge(int(node.edges[0]))
+		var e1: Dictionary = _edge(int(node.edges[1]))
+		if e0.is_empty() or e1.is_empty():
+			continue
+		if bool(e0.interchange) or bool(e1.interchange):
+			continue
+		if bool(e0.oneway) or bool(e1.oneway):
+			continue
+		if str(e0.kind) == "highway" or str(e1.kind) == "highway":
+			continue
+		var t0 := _tangent_out(e0, int(node.id))
+		var t1 := _tangent_out(e1, int(node.id))
+		if t0.length() < 0.001 or t1.length() < 0.001:
+			continue
+		if (-t0).dot(t1) < 0.85:
+			continue
+		_chaikin_tip(e0, int(node.id), 32.0, 4)
+		_chaikin_tip(e1, int(node.id), 32.0, 4)
+
+
+func _chaikin_tip(edge: Dictionary, node_id: int, tip_len: float, passes: int) -> void:
+	var pts: PackedVector3Array = edge.points
+	if pts.size() < 6:
+		return
+	var at_start := int(edge.a) == node_id
+	# Extract tip region, Chaikin it, splice back.
+	var tip := PackedVector3Array()
+	var body := PackedVector3Array()
+	var remaining := tip_len
+	if at_start:
+		tip.append(pts[0])
+		var cut_i := 1
+		for i in range(pts.size() - 1):
+			var seg := pts[i].distance_to(pts[i + 1])
+			tip.append(pts[i + 1])
+			cut_i = i + 1
+			remaining -= seg
+			if remaining <= 0.0:
+				break
+		for i in range(cut_i, pts.size()):
+			body.append(pts[i])
+	else:
+		tip.append(pts[pts.size() - 1])
+		var cut_j := pts.size() - 2
+		for i in range(pts.size() - 1, 0, -1):
+			var seg2 := pts[i].distance_to(pts[i - 1])
+			tip.append(pts[i - 1])
+			cut_j = i - 1
+			remaining -= seg2
+			if remaining <= 0.0:
+				break
+		for i in range(cut_j + 1):
+			body.append(pts[i])
+		# tip is node→…→far; reverse to far→node for end splice later
+	if tip.size() < 4:
+		return
+	for _p in range(passes):
+		var nxt := PackedVector3Array()
+		nxt.append(tip[0])
+		for i in range(tip.size() - 1):
+			var a: Vector3 = tip[i]
+			var b: Vector3 = tip[i + 1]
+			var q := a.lerp(b, 0.25)
+			var r := a.lerp(b, 0.75)
+			q.y = a.y
+			r.y = b.y
+			nxt.append(q)
+			nxt.append(r)
+		nxt.append(tip[tip.size() - 1])
+		tip = nxt
+	# Re-pin exact node tip.
+	var node_pos: Vector3 = _node(node_id).pos
+	var rebuilt := PackedVector3Array()
+	if at_start:
+		tip[0] = node_pos
+		for p in tip:
+			rebuilt.append(p)
+		for i in range(1, body.size()):
+			rebuilt.append(body[i])
+	else:
+		# tip was built node→far; reverse to far→node
+		tip[0] = node_pos
+		for i in range(body.size() - 1):
+			rebuilt.append(body[i])
+		for i in range(tip.size() - 1, -1, -1):
+			rebuilt.append(tip[i])
+		rebuilt[rebuilt.size() - 1] = node_pos
+	if rebuilt.size() < 3:
+		return
+	edge.points = _resample(rebuilt, SAMPLE)
 
 
 func _ease_collinear_tip_curvature() -> void:
@@ -832,8 +1100,8 @@ func _ease_collinear_tip_curvature() -> void:
 			continue
 		if (-t0).dot(t1) < 0.85:
 			continue
-		_laplacian_tip(e0, int(node.id), 22.0, 7)
-		_laplacian_tip(e1, int(node.id), 22.0, 7)
+		_laplacian_tip(e0, int(node.id), 44.0, 14)
+		_laplacian_tip(e1, int(node.id), 44.0, 14)
 
 
 func _laplacian_tip(edge: Dictionary, node_id: int, tip_len: float, passes: int) -> void:
