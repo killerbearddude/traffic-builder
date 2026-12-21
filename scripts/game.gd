@@ -628,15 +628,15 @@ func _join_inset_for_node(node_id: int, edge_id: int, for_curb: bool) -> float:
 		if for_curb:
 			return mouth + 3.2
 		return -1.35
-	# Axis-aligned orthogonal: asphalt stops inside the pad; edge curbs stop at the
-	# corner-arc tangents (shoulder_half - return_r).
+	# Axis-aligned orthogonal: both stop at the pad corner-arc tangents.
 	if _node_wants_axis_fillets(node):
 		var ah := _asphalt_half_for_node(node)
-		var sh := _shoulder_half_for_node(node)
 		var return_r := 2.8
+		# Tangent of asphalt rounded corner: ah - asphalt_r, asphalt_r = return_r - curb_w.
+		var asphalt_r := clampf(return_r - 1.0, 1.6, 2.5)
 		if for_curb:
-			return maxf(sh - return_r, 0.4)
-		return maxf(ah - 0.2, 0.5)
+			return maxf(ah - asphalt_r, 0.4)
+		return maxf(ah - asphalt_r, 0.4)
 	if for_curb:
 		return mouth + 0.15
 	return -1.1
@@ -814,7 +814,31 @@ func _junction(node: Dictionary) -> Node3D:
 		var pad := _mesh_instance(_filled_polygon_2d(asphalt_outline, pos.y + 0.008), asphalt_color, 0.88)
 		pad.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		root.add_child(pad)
-		_add_curb_ring(root, pos, asphalt_half, shoulder_half, asphalt_r, return_r)
+		# Cream returns as thin ribbons on the pad's rounded corners only (not floating
+		# grass crescents, not a mouth-crossing ring).
+		var curb_w := shoulder_half - asphalt_half
+		var t := asphalt_half - asphalt_r
+		var mid_r := asphalt_r + curb_w * 0.5
+		var steps := 12
+		var corners: Array = [
+			{"s0": 1.0, "s1": -1.0, "a0": -PI * 0.5, "a1": 0.0},
+			{"s0": 1.0, "s1": 1.0, "a0": 0.0, "a1": PI * 0.5},
+			{"s0": -1.0, "s1": 1.0, "a0": PI * 0.5, "a1": PI},
+			{"s0": -1.0, "s1": -1.0, "a0": PI, "a1": PI * 1.5},
+		]
+		var c2 := Vector2(pos.x, pos.z)
+		for corner_variant in corners:
+			var corner: Dictionary = corner_variant
+			var fc := c2 + Vector2(float(corner.s0) * t, float(corner.s1) * t)
+			var mid := PackedVector3Array()
+			for s_i in range(steps + 1):
+				var u := float(s_i) / float(steps)
+				var ang := lerpf(float(corner.a0), float(corner.a1), u)
+				var p := fc + Vector2(cos(ang), sin(ang)) * mid_r
+				mid.append(Vector3(p.x, pos.y, p.y))
+			var rim := _mesh_instance(_ribbon(mid, curb_w, 0.02), Color(0.40, 0.38, 0.34), 0.92)
+			rim.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+			root.add_child(rim)
 		return root
 	# Acute / rotated / other: ribbon overlap (+ acute pad). No cream fans.
 	return root
