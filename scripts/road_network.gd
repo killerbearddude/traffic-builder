@@ -179,9 +179,9 @@ func place_diamond(center: Vector3, yaw: float) -> bool:
 	var ids := {}
 	ids.west_end = _add_node(_xform(Vector3(-56, GROUND_Y, 0), center, yaw), true)
 	ids.west_top = _add_node(_xform(Vector3(-36, DECK_Y, 0), center, yaw), true)
-	ids.west_ramp = _add_node(_xform(Vector3(-28, DECK_Y, 0), center, yaw), true)
+	ids.west_ramp = _add_node(_xform(Vector3(-22, DECK_Y, 0), center, yaw), true)
 	ids.bridge = _add_node(_xform(Vector3(0, DECK_Y, 0), center, yaw), true)
-	ids.east_ramp = _add_node(_xform(Vector3(28, DECK_Y, 0), center, yaw), true)
+	ids.east_ramp = _add_node(_xform(Vector3(22, DECK_Y, 0), center, yaw), true)
 	ids.east_top = _add_node(_xform(Vector3(36, DECK_Y, 0), center, yaw), true)
 	ids.east_end = _add_node(_xform(Vector3(56, GROUND_Y, 0), center, yaw), true)
 	ids.art_north = _add_node(_xform(Vector3(0, GROUND_Y, -50), center, yaw), true)
@@ -199,18 +199,19 @@ func place_diamond(center: Vector3, yaw: float) -> bool:
 	_add_sampled(ids.north_junc, ids.south_junc, "arterial")
 	_add_sampled(ids.south_junc, ids.art_south, "arterial")
 
-	# Longer parallel run along the deck before peeling toward the arterial.
+	# Long highway taper (stay parallel to the deck), then arrive nearly perpendicular
+	# to the arterial so ~90° curb returns can form.
 	_add_ramp(ids.west_ramp, ids.south_junc, center, yaw, [
-		Vector3(-18.0, DECK_Y, 1.1), Vector3(-9.0, 0.4, 17.0),
+		Vector3(-16.0, DECK_Y, 0.45), Vector3(-11.5, 0.25, 18.8),
 	])
 	_add_ramp(ids.south_junc, ids.east_ramp, center, yaw, [
-		Vector3(9.0, 0.4, 17.0), Vector3(18.0, DECK_Y, 1.1),
+		Vector3(11.5, 0.25, 18.8), Vector3(16.0, DECK_Y, 0.45),
 	])
 	_add_ramp(ids.east_ramp, ids.north_junc, center, yaw, [
-		Vector3(18.0, DECK_Y, -1.1), Vector3(9.0, 0.4, -17.0),
+		Vector3(16.0, DECK_Y, -0.45), Vector3(11.5, 0.25, -18.8),
 	])
 	_add_ramp(ids.north_junc, ids.west_ramp, center, yaw, [
-		Vector3(-9.0, 0.4, -17.0), Vector3(-18.0, DECK_Y, -1.1),
+		Vector3(-11.5, 0.25, -18.8), Vector3(-16.0, DECK_Y, -0.45),
 	])
 
 	has_interchange = true
@@ -667,7 +668,7 @@ func _add_ramp(a_id: int, b_id: int, center: Vector3, yaw: float, handles: Array
 	var h1: Vector3 = _xform(handles[0], center, yaw)
 	var h2: Vector3 = _xform(handles[1], center, yaw)
 	var points := PackedVector3Array()
-	var steps := 56
+	var steps := 48
 	for i in range(steps + 1):
 		var t := float(i) / float(steps)
 		points.append(_bezier_cubic(start, h1, h2, finish, t))
@@ -801,15 +802,15 @@ func _smooth_path_kinks() -> void:
 		var blend := 40.0 if path_dot < 0.85 else (38.0 if path_dot < 0.97 else 36.0)
 		# Curve→connector: even longer shared blend so offset curbs stay tangent.
 		if axis0 < 0.8 and axis1 < 0.8 and path_dot > 0.85:
-			blend = 56.0
+			blend = 48.0
 		if bend0:
 			_blend_edge_end(e0, int(node.id), path_dir, blend)
-			_pin_edge_end_tangent(e0, int(node.id), path_dir, 28.0)
+			_pin_edge_end_tangent(e0, int(node.id), path_dir, 20.0)
 		else:
 			_pin_edge_end_tangent(e0, int(node.id), -t0, 2.0)
 		if bend1:
 			_blend_edge_end(e1, int(node.id), -path_dir, blend)
-			_pin_edge_end_tangent(e1, int(node.id), -path_dir, 28.0)
+			_pin_edge_end_tangent(e1, int(node.id), -path_dir, 20.0)
 		else:
 			_pin_edge_end_tangent(e1, int(node.id), -t1, 2.0)
 	_smooth_polyline_body_kinks()
@@ -839,9 +840,9 @@ func _unify_collinear_through_splines() -> void:
 		var t1 := _tangent_out(e1, int(node.id))
 		if t0.length() < 0.001 or t1.length() < 0.001:
 			continue
-		if (-t0).dot(t1) < 0.88:
+		if (-t0).dot(t1) < 0.92:
 			continue
-		_splice_shared_through_cubic(e0, e1, int(node.id), 48.0)
+		_splice_shared_through_cubic(e0, e1, int(node.id), 36.0)
 
 
 func _splice_shared_through_cubic(
@@ -904,24 +905,16 @@ func _splice_shared_through_cubic(
 		if d < closest_d:
 			closest_d = d
 			closest_i = i
-	# Keep the cubic point — do NOT snap to node_pos (that re-introduced a curb
-	# step when the cubic apex missed the stored node).
-	var join_pt: Vector3 = mid[closest_i]
-	join_pt.y = node_pos.y
-	var mid0 := PackedVector3Array()  # a → join
+	var mid0 := PackedVector3Array()  # a → node
 	for i in range(closest_i + 1):
 		mid0.append(mid[i])
-	mid0[mid0.size() - 1] = join_pt
-	var mid1 := PackedVector3Array()  # join → b
-	mid1.append(join_pt)
+	mid0[mid0.size() - 1] = node_pos
+	var mid1 := PackedVector3Array()  # node → b
+	mid1.append(node_pos)
 	for i in range(closest_i + 1, mid.size()):
 		mid1.append(mid[i])
 	_write_edge_through_half(e0, node_id, cut0, mid0, true)
 	_write_edge_through_half(e1, node_id, cut1, mid1, false)
-	# Slide the graph node onto the cubic so lanes/junctions match the curb.
-	var nref: Dictionary = _node(node_id)
-	if not nref.is_empty():
-		nref.pos = join_pt
 
 
 func _edge_points_away(edge: Dictionary, node_id: int) -> PackedVector3Array:
