@@ -704,21 +704,19 @@ func _junction(node: Dictionary) -> Node3D:
 		var s_half: float = float(approach.shoulder_half)
 		var next_s: float = float(next.shoulder_half)
 		var fillet_r := _fillet_radius(approach, next, a_half, next_a)
-		# Shorten the mouth chord by the curb radius so the arc can round the corner (rounded-rect style).
-		var trim_a := minf(fillet_r, a_half * 0.85)
 		var mouth_a: Vector3 = pos + approach.dir * float(approach.inset)
-		var left_a: Vector3 = mouth_a - approach.right * a_half + approach.right * trim_a
-		var right_a: Vector3 = mouth_a + approach.right * a_half - approach.right * trim_a
+		# Full mouth chord matches the trimmed road ribbon end — no notch at the pad edge.
+		var left_a: Vector3 = mouth_a - approach.right * a_half
+		var right_a: Vector3 = mouth_a + approach.right * a_half
 		left_a.y = pos.y
 		right_a.y = pos.y
 		asphalt_poly.append(left_a)
 		asphalt_poly.append(right_a)
 		if float(approach.dir.dot(next.dir)) < -0.78:
 			continue
-		# Build a temporary approach pair whose mouths sit at the shortened corner points.
+		# Curb return sits just past the mouth so the arc rounds into the grass, Cities-style.
 		var corner_a := approach.duplicate()
 		var corner_b := next.duplicate()
-		# Offset mouths outward by fillet_r so circular returns land on the shortened corners.
 		corner_a["inset"] = float(approach.inset) + fillet_r
 		corner_b["inset"] = float(next.inset) + fillet_r
 		var a_arc := _curb_fillet_arc(pos, corner_a, corner_b, a_half, next_a, fillet_r, 12)
@@ -858,7 +856,7 @@ func _curb_fillet_arc(center: Vector3, approach: Dictionary, next: Dictionary, h
 				# Keep sweeps under ~130° so joins stay corner-local, not circular blobs.
 				if mid_out.dot(bisector) >= 0.0 and absf(delta) <= PI * 0.72:
 					var arc := PackedVector3Array()
-					for step in range(1, steps):
+					for step in range(steps + 1):
 						var t := float(step) / float(steps)
 						var ang := a0 + delta * t
 						var rad := lerpf(r0, r1, t)
@@ -870,7 +868,7 @@ func _curb_fillet_arc(center: Vector3, approach: Dictionary, next: Dictionary, h
 	var ctrl: Vector3 = (start + end) * 0.5 + bisector * bulge
 	ctrl.y = center.y
 	var bezier_arc := PackedVector3Array()
-	for step in range(1, steps):
+	for step in range(steps + 1):
 		var u := float(step) / float(steps)
 		var omu := 1.0 - u
 		var pt: Vector3 = start * (omu * omu) + ctrl * (2.0 * omu * u) + end * (u * u)
